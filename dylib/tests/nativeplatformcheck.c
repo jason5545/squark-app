@@ -66,7 +66,7 @@ int main(void) {
 
     expect("the appinfo folder without appinfo.vdf",
            "case \"$1\" in */Steam/appcache/appinfo) printf 'mac=\\nwindows=\\n' ;; *) exit 1 ;; esac",
-           "window.__NOTPROTON_NATIVE_PLATFORM__={mac:new Set([]),windows:new Set([])};\n");
+           "window.__HADRON_NATIVE_PLATFORM__={mac:new Set([]),windows:new Set([])};\n");
     char vdf[PATH_MAX];
     snprintf(vdf, sizeof(vdf), "%s/Library/Application Support/Steam", home);
     mkdir(vdf, 0755);
@@ -76,7 +76,7 @@ int main(void) {
     fclose(fopen(vdf, "w"));
     expect("appinfo.vdf when it exists",
            "case \"$1\" in */Steam/appcache/appinfo.vdf) printf 'mac=\\nwindows=\\n' ;; *) exit 1 ;; esac",
-           "window.__NOTPROTON_NATIVE_PLATFORM__={mac:new Set([]),windows:new Set([])};\n");
+           "window.__HADRON_NATIVE_PLATFORM__={mac:new Set([]),windows:new Set([])};\n");
     unlink(vdf);
     *strrchr(vdf, '/') = '\0';
     rmdir(vdf);
