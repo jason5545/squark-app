@@ -96,10 +96,11 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
   `calloc`, `rand`, `isalpha`, `isdigit`, `isspace`, `strtok`, ...). The table: 4864 -> 5514 functions.
   One exception to "the same low lane": with MXCSR's FTZ set and DAZ clear, AH makes FZ flush only results, while
   without AH FZ flushes denormal inputs too. So under FTZ alone a denormal argument used to be read as zero and is now
-  read as it is, which is what x86 does with DAZ clear: `sqrt(4.9e-324)` 0 -> 2.2e-162, `_logb` of a denormal -inf ->
-  -1024, the bits of `log10` and `pow(x, 0.5)` now those of macOS's libm. 16 of ucrtbase's functions and 11 of msvcrt's
-  give other values in mathsweep's `ftzonly` mode, some with another errno count; every other mode is unchanged
-  (squark records 25.87).
+  read the way x86 reads it with DAZ clear; a denormal result is still flushed to zero (that half was not measured
+  against x86). `sqrt(4.9e-324)` 0 -> 2.2e-162, `_logb` of a denormal -inf -> -1024, the bits of `log10` and
+  `pow(x, 0.5)` now those of macOS's libm with FZ off. 16 of ucrtbase's functions and 11 of msvcrt's give other
+  values in mathsweep's `ftzonly` mode, some with another errno count; every other mode is unchanged. Jason accepted
+  this on 11/23; `mathcmp.py` fails when the list of differing functions is not exactly those (squark records 25.87).
   Since 11/23 (squark records 25.87) a fence is checked, not taken by name: a function named in `fpcrscan.py`'s
   `FENCES` or `ASSERTS` ends a path only when its own body drops the bits (`mrs`, the 0x9f06 mask, `msr fpcr`) on
   every path from its entry, or when it is an import thunk to such a function; the walk stops at the `mrs`, so the
@@ -114,6 +115,16 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
   a call through an import only the ARM64EC view lists kept out: `__chkstk_arm64ec` (`fwrite`, `fputs`, `fflush`,
   `fseek`, `perror`, `_write`, ...) and ntdll's `RtlGetEnabledExtendedFeatures`, `RtlLocateExtendedFeature`, ...
   (kernelbase's XState functions, `Wow64GetThreadContext`).
+  Council round 2 (same day): a drop must be the one shape the compiler makes of Wine's code (`mrs xF`; optionally
+  `tst xF` with 0x9f06 and a `b.eq` past the `msr`; `and` with ~0x9f06 or `bic` with 0x9f06; `msr fpcr` of that
+  result) and the body may not write FPCR anywhere else, so a drop with the `and` missing, the branch inverted, the
+  read value written back unchanged, or the caller's value put back before a return is no fence. Exports and imports
+  resolve to the ARM64EC view's function first (by the CHPE code map): the ARM64 view's export of a name can be other
+  code (ntdll's `_setjmpex`: ARM64 code at one RVA, the EC one at another with an indirect call it can't follow, which
+  kept ucrtbase's and msvcrt's `_setjmp` and `_setjmpex` on the list through their imports), and the table holds no
+  ARM64 view functions any more (FEX only ever looks up the EC function an x64 call reaches). 5385 -> 3983 entries,
+  every one of the 1402 removed an ARM64 view function; the ARM64EC entries are the same (ntdll 1383, kernelbase 831,
+  kernel32 319, ucrtbase 609 with 43 scalar, msvcrt 468 with 32, d3d12core 371, d3d12 2).
 - `0045`: a return whose call-return stack prediction holds falls through to its `ret`. The L1 lookup for the other
   case (eight instructions) sat between the compare and the `ret`, and every return branched over it; it is now
   emitted after the unit's code, the same instructions ending in the same `ret`. `SQUARK_FEX_RET_LOOKUP_INLINE=1`

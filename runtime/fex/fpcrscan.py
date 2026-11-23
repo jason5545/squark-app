@@ -63,8 +63,9 @@ frint family, fmaxnm/fminnm, fabs, fneg). Those give the same value in the low l
   of both signs, every exponent; only the sign and payload of NaN results differ). Compare again with that program
   after any change to Wine's math code or the compiler before trusting a new table.
 - one value does change: with MXCSR's FTZ set and DAZ clear, FZ without AH also flushes denormal inputs, with AH only
-  results. A denormal argument is then read as it is (as on x86) instead of as zero: mathsweep's ftzonly mode, apart
-  in mathcmp.py (squark records 25.87).
+  results. A denormal argument is then read as x86 reads it with DAZ clear, not as zero; a denormal result is still
+  flushed (not measured against x86): mathsweep's ftzonly mode, checked apart against an expected list in
+  mathcmp.py (squark records 25.87).
 - the trap enables are only armed when the guest unmasked an exception in MXCSR. FEX checks them on such a call and
   switches FPCR as before when any is set.
 msvcrt's math_error ends a path: Wine patch 0073 makes it drop the JIT's bits before it calls the program's matherr
@@ -258,6 +259,50 @@ def hybrid_exports(pe):
     return res
 
 
+def code_kind(pe, rva):
+    """What the CHPE code map says rva is: 0 ARM64, 1 ARM64EC, 2 AMD64 (x64), None outside the map or without one."""
+    if not hasattr(pe, '_codemap'):
+        meta = pe.chpe()
+        pe._codemap = []
+        if meta and meta[1]:
+            o = pe.off(meta[1])
+            for k in range(meta[2]):
+                start, length = struct.unpack_from('<II', pe.d, o + 8 * k)
+                pe._codemap.append((start & ~3, (start & ~3) + length, start & 3))
+    for b, e, kind in pe._codemap:
+        if b <= rva < e:
+            return kind
+    return None
+
+
+def ec_exports(pe):
+    """Export name -> RVA of the ARM64EC function an ARM64EC caller (an x64 caller too) of an ARM64X image's export
+    reaches, for every export of the ARM64EC view (llvm-readobj's HybridObject) whose target, through the
+    redirection table, is ARM64EC code by the CHPE code map. The ARM64 view's export of the same name can be another
+    function (ntdll's _setjmpex: ARM64 code at one RVA, the EC one with an indirect call at another). An export
+    whose target is x64 code (an x64 entry, a jmp thunk to an import) is left out: its callers go where that code
+    jumps, which resolve_import follows through the ARM64 view's import thunks. Empty for an image without the view."""
+    out = subprocess.run([READOBJ, '--coff-exports', pe.path], capture_output=True, text=True).stdout
+    meta = pe.chpe()
+    red = {}
+    if meta and meta[4]:
+        o = pe.off(meta[4])
+        red = dict(struct.iter_unpack('<II', pe.d[o:o + 8 * meta[13]]))
+    res, hybrid, name = {}, False, None
+    for line in out.splitlines():
+        t = line.strip()
+        if t.startswith('HybridObject'):
+            hybrid = True
+        elif hybrid and t.startswith('Name:'):
+            name = t[5:].strip()
+        elif hybrid and t.startswith('RVA:') and name:
+            rva = red.get(int(t[4:].strip(), 16), int(t[4:].strip(), 16))
+            if code_kind(pe, rva) == 1:
+                res[name] = rva
+            name = None
+    return res
+
+
 def symbols(pe):
     """[(name, RVA, is function)] from the COFF symbol table of our own builds."""
     out = subprocess.run([OBJDUMP, '-t', pe.path], capture_output=True, text=True).stdout
@@ -400,6 +445,7 @@ class Scan:
         self.imps = pe.imports()
         self.exps = None
         self.hexps = None  # the ARM64EC view's exports (hybrid_exports), for imports only that view has
+        self.ecx = None    # the ARM64EC view's exports that are ARM64EC code (ec_exports): what EC callers reach
         self.syms = symbols(pe)
         self.byname = {}
         for n, r, f in self.syms:
@@ -455,16 +501,61 @@ class Scan:
         return None if isinstance(node, str) else node + ('%s!%s' % (dll, name),)
 
     def drop_at(self, a):
-        """a is the mrs of a drop of the JIT's bits: mrs xN, fpcr; the mask 0x9f06 moved into a register within four
-        instructions either way; msr fpcr within the next eight."""
+        """The address of the msr when a is the mrs of a drop of the JIT's bits, else None. The one shape accepted,
+        instruction by instruction in a straight line from a (other instructions in between may not touch the
+        registers involved): mrs xF, fpcr; optionally tst xF, xM with xM holding 0x9f06 and a b.eq to the instruction
+        after the msr (it skips the drop only when those bits are already clear); and xD, xF, xN with xN holding
+        ~0x9f06, or bic xD, xF, xM; msr fpcr, xD. The mask registers may be set before a (mov #0x9f06, #-0x9f07)."""
         ins = self.code.get(a)
         if not ins or ins[0] != 'mrs' or not ins[1].lower().replace(' ', '').endswith(',fpcr'):
-            return False
-        near = [self.code.get(a + 4 * k) for k in range(-4, 5)]
-        mask = any(i and i[0] == 'mov' and re.search(r'#(0x9f06|-0x9f07)\b', i[1]) for i in near)
-        after = [self.code.get(a + 4 * k) for k in range(1, 9)]
-        store = any(i and i[0] == 'msr' and i[1].lower().replace(' ', '').startswith('fpcr,') for i in after)
-        return mask and store
+            return None
+        num = lambda r: int(r[1:]) if re.fullmatch(r'[wx]\d+', r) else None
+        ops = lambda i: [x.strip() for x in i[1].split(',')]
+        val = {}
+        for k in range(-8, 0):  # the masks moved before the mrs, in a straight line, not written again since
+            p = self.code.get(a + 4 * k)
+            if p is None or p[0].startswith('b') or p[0] in CONDITIONAL or p[0] == 'ret':
+                val = {}
+                continue
+            o = ops(p)
+            if p[0] == 'mov' and len(o) == 2 and o[1] in ('#0x9f06', '#-0x9f07'):
+                val[num(o[0])] = 'mask' if o[1] == '#0x9f06' else 'notmask'
+            elif p[0] not in READS_ONLY and not p[0].startswith('st') and o and num(o[0]) is not None:
+                val.pop(num(o[0]), None)
+        val[num(ops(ins)[0])] = 'fpcr'
+        tested = skip = None
+        for k in range(1, 9):
+            at = a + 4 * k
+            i = self.code.get(at)
+            if i is None:
+                return None
+            mn, o = i[0], ops(i)
+            if mn == 'msr':
+                if o[0].lower() != 'fpcr' or val.get(num(o[1])) != 'dropped':
+                    return None
+                if skip is not None and skip != at + 4:
+                    return None
+                return at
+            if mn == 'tst' and len(o) == 2 and val.get(num(o[0])) == 'fpcr' and val.get(num(o[1])) == 'mask':
+                tested = True
+                continue
+            if mn == 'b.eq' and tested and skip is None:
+                skip = int(HEX.findall(i[1])[-1], 16) - self.pe.base
+                continue
+            if mn in ('and', 'bic') and len(o) == 3 and val.get(num(o[1])) == 'fpcr' and \
+                    val.get(num(o[2])) == ('notmask' if mn == 'and' else 'mask'):
+                val[num(o[0])] = 'dropped'
+                continue
+            if mn == 'mov' and len(o) == 2 and o[1] in ('#0x9f06', '#-0x9f07'):
+                val[num(o[0])] = 'mask' if o[1] == '#0x9f06' else 'notmask'
+                continue
+            if mn.startswith('b') or mn in CONDITIONAL or mn in ('ret', 'br', 'blr', 'svc'):
+                return None  # any other branch in between
+            if mn in READS_ONLY or mn.startswith('st'):
+                continue
+            if o and num(o[0]) is not None:  # writes a register: whatever it held is gone
+                val.pop(num(o[0]), None)
+        return None
 
     def verify_fence(self, rva):
         """(fence points, full, why) for a function named as a fence. Fence points: the drops (drop_at) in its body.
@@ -478,9 +569,16 @@ class Scan:
             fb, fe = rva, rva + 4 * 64
             if self.code[rva][0] in ('adrp', 'jmpq', 'b'):
                 return set(), False, 'a thunk, not a body (%s %s)' % self.code[rva]
-        points = {a for a in range(fb, fe, 4) if self.drop_at(a)}
+        drops = {a: self.drop_at(a) for a in range(fb, fe, 4)}
+        drops = {a: m for a, m in drops.items() if m is not None}
+        points = set(drops)
         if not points:
             return set(), False, 'no mrs/msr fpcr drop in its body'
+        # any other write to FPCR in the body (putting the caller's value back before a return) undoes the drop
+        other = [a for a in range(fb, fe, 4) if self.code.get(a, ('',))[0] == 'msr'
+                 and self.code[a][1].lower().replace(' ', '').startswith('fpcr,') and a not in drops.values()]
+        if other:
+            return set(), False, 'another msr fpcr at %#x' % other[0]
         work, seen = [rva], set()
         while work:
             a = work.pop()
@@ -769,6 +867,11 @@ def resolve_import(dll, name, hops=0):
     img = image(dll)
     if img is None:
         return 'import %s!%s: not one of our images' % (dll, name)
+    # ARM64EC callers reach the EC view's export: that function, when it is ARM64EC code
+    if img.ecx is None:
+        img.ecx = ec_exports(img.pe)
+    if name in img.ecx:
+        return (img, img.ecx[name])
     if img.exps is None:
         img.exps = img.pe.exports()
     target = img.exps.get(name)
@@ -865,9 +968,13 @@ def candidates(scan):
     """What x64 code can reach: the EC entry of every export and every EC function symbol ('#name'); for
     VTABLE_IMAGES the exports and the functions their data points at."""
     out = {}
+    if scan.ecx is None:
+        scan.ecx = ec_exports(scan.pe)
     for name, target in scan.pe.exports().items():
         if not isinstance(target, str):
-            out[name] = scan.ec_entry(name, target)
+            out[name] = scan.ecx.get(name, scan.ec_entry(name, target))
+    for name, target in scan.ecx.items():  # exports of the EC view alone
+        out.setdefault(name, target)
     if os.path.basename(scan.pe.path).lower() in VTABLE_IMAGES:
         names = {r: n for n, r, f in scan.syms if f}
         for r in data_pointers(scan):
@@ -876,7 +983,10 @@ def candidates(scan):
     for n, r, f in scan.syms:
         if f and n.startswith('#') and r in scan.code:
             out.setdefault(n, r)
-    return out
+    # An ARM64X image's ARM64 view (code map kind 0) never runs in an ARM64EC process, and FEX looks up the ARM64EC
+    # function an x64 call reaches: an export whose EC view entry is x64 code (an x64 entry, a jmp thunk) left only
+    # its ARM64 view's function here, which no lookup can match
+    return {n: r for n, r in out.items() if code_kind(scan.pe, r) != 0}
 
 
 def main():
