@@ -26,6 +26,13 @@ our other images, following forwarders and api sets) and rejects it when any rea
 A call to ntdll's debug output entry points (__wine_dbg_header, __wine_dbg_strdup, __wine_dbg_output) ends a path:
 Wine patch 0070 makes them drop the JIT's bits for the rest of the call.
 
+Fences are checked, not taken by name (Scan.verify_fence). A function named in FENCES or ASSERTS is one only when its
+own body has the drop: mrs xN, fpcr, the mask 0x9f06 next to it, and msr fpcr after it. The walk stops at that mrs
+(the fence point), so what comes before it (prologue, stack probe) is checked like any other code. A call or tail call
+to the function ends the caller's path only when every path from its entry to a return goes through a fence point (a
+full fence); otherwise it is walked like any callee. A build without the Wine patches that add the drops (0070, 0073,
+0074) gets no fences from them, and the table shrinks to what holds without.
+
 Raising an exception (RtlRaiseException, RtlRaiseStatus) ends a path: only error paths of listed functions reach it
 (a unix call failing while a debug message is written, heap corruption, a critical section wait timing out), and the
 dispatch then runs with the JIT's FPCR as it already does for every exception raised in JIT code (self-modifying-code
@@ -55,6 +62,9 @@ frint family, fmaxnm/fminnm, fabs, fneg). Those give the same value in the low l
   tools/msfs-harness/mods/x64shape/mathsweep.c found identical with and without the JIT's bits (special values, NaNs
   of both signs, every exponent; only the sign and payload of NaN results differ). Compare again with that program
   after any change to Wine's math code or the compiler before trusting a new table.
+- one value does change: with MXCSR's FTZ set and DAZ clear, FZ without AH also flushes denormal inputs, with AH only
+  results. A denormal argument is then read as it is (as on x86) instead of as zero: mathsweep's ftzonly mode, apart
+  in mathcmp.py (squark records 25.87).
 - the trap enables are only armed when the guest unmasked an exception in MXCSR. FEX checks them on such a call and
   switches FPCR as before when any is set.
 msvcrt's math_error ends a path: Wine patch 0073 makes it drop the JIT's bits before it calls the program's matherr
@@ -182,6 +192,26 @@ class PE:
             iat = self.dirs[12][0]
             for slot, imp in list(out.items()):
                 out[slot - iat + meta[11]] = imp
+            # An ARM64X image's ARM64EC view has import lists of its own (llvm-readobj prints them under HybridObject):
+            # ntdll's starts one slot later and ends with RtlIsEcCode, __chkstk_arm64ec, _setjmp, which the ARM64
+            # view does not have. Native code reads the auxiliary IAT slot that parallels the EC view's.
+            text = subprocess.run([READOBJ, '--coff-imports', self.path], capture_output=True, text=True).stdout
+            hybrid, dll, ft, j = False, None, None, 0
+            for line in text.splitlines():
+                t = line.strip()
+                if t.startswith('HybridObject'):
+                    hybrid = True
+                elif not hybrid:
+                    continue
+                elif t.startswith('Name:'):
+                    dll, ft, j = t[5:].strip().lower(), None, 0
+                elif t.startswith('ImportAddressTableRVA:'):
+                    ft = int(t.split(':')[1], 16)
+                elif t.startswith('Symbol:') and dll and ft is not None:
+                    name = t[7:].strip().rsplit(' (', 1)[0].strip()
+                    if name:
+                        out[ft + 8 * j - iat + meta[11]] = (dll, name)
+                    j += 1
         return out
 
 
@@ -250,11 +280,13 @@ FENCED = ('pNotifyMapViewOfSection', 'pNotifyMemoryAlloc', 'pNotifyMemoryFree', 
           'pUpdateProcessorInformation', 'pGetX87State', 'pKeepX64DebugRegisters', 'pGetX64Mxcsr', 'pSetX64Mxcsr',
           'pGuestProtection', 'pGuestProtectionRange')
 SINKS = ('RtlRaiseException', 'RtlRaiseStatus', '#RtlRaiseException', '#RtlRaiseStatus')
-# The CRT's assertion failure ends the process (message, then abort): vkd3d-proton's release build keeps its asserts,
-# whose failure ends a path. Not listed themselves (the check can't follow them: an x64 caller keeps the switch).
-# ntdll's own _assert is checked as before (it raises an exception).
-# _amsg_exit is the CRT's fatal runtime error (message, then _exit(255)): msvcrt_get_thread_data calls it when a
-# thread's data cannot be allocated, which kept _errno, the ctype functions, _stricmp, calloc and rand off the list.
+# The CRT's assertion failure (message, then abort) and fatal runtime error _amsg_exit (message, the program's
+# _aexit_rtn(255)) end a path because of Wine patch 0074: they drop the JIT's bits first thing, so what they run next
+# (message boxes, console output, any code) runs with the native FPCR. They are fences like FENCES and checked the same
+# way (Scan.verify_fence): without 0074 they are walked like any function and fail. vkd3d-proton's release build keeps
+# its asserts; msvcrt_get_thread_data calls _amsg_exit when a thread's data cannot be allocated, which would otherwise
+# keep _errno, the ctype functions, _stricmp, calloc and rand off the list. Not listed themselves (an x64 caller keeps
+# the switch). ntdll's own _assert is checked as before (it raises an exception).
 ASSERTS = ('_assert', '#_assert', '_wassert', '#_wassert', '_amsg_exit', '#_amsg_exit')
 ASSERT_IMAGES = ('ucrtbase.dll', 'msvcrt.dll')
 # Wine patch 0070: ntdll's debug output entry points drop the JIT's FPCR bits for the rest of the call, so a path that
@@ -311,6 +343,7 @@ SCALAR_ALLOW = frozenset(
     'powf fmodf'.split())
 VECTOR_REG = re.compile(r'\bv\d+\.|\bq\d+\b|\bz\d+\b')
 ELEMENT = re.compile(r'\[\d+\]|\bq\d+\b')
+LANE_LIST = re.compile(r'\}\s*\[\d+\]')  # a register list with a lane: ld1 { v0.s }[1], [x0]
 
 
 FP_REG = re.compile(r'\b(?:v(\d+)(\.\w+)?(\[\d+\])?|([qdshb])(\d+))\b')
@@ -366,6 +399,7 @@ class Scan:
         self.begins = [b for b, e in self.funcs]
         self.imps = pe.imports()
         self.exps = None
+        self.hexps = None  # the ARM64EC view's exports (hybrid_exports), for imports only that view has
         self.syms = symbols(pe)
         self.byname = {}
         for n, r, f in self.syms:
@@ -376,9 +410,24 @@ class Scan:
         self.icheckers = vars_of(ICHECKERS)
         self.fenced = vars_of(FENCED)
         self.sinks = vars_of(SINKS)
-        self.asserts = vars_of(ASSERTS) if os.path.basename(pe.path).lower() in ASSERT_IMAGES else set()
-        self.sinks |= self.asserts
-        self.fences = vars_of(FENCES)
+        named = vars_of(FENCES)
+        if os.path.basename(pe.path).lower() in ASSERT_IMAGES:
+            named |= vars_of(ASSERTS)
+        # checked fences (verify_fence): fence points end the walk; full fences also end a caller's path at the call
+        self.fence_points, self.fences, self.fence_report = set(), set(), {}
+        for r in sorted(named):
+            points, full, why = self.verify_fence(r)
+            if not points and not full:
+                # an import thunk (adrp x16; ldr x16, [x16, #slot]; br x16) to a full fence of another image is one too:
+                # every image's own __wine_dbg_header is such a thunk to ntdll's
+                target = self.thunk_target(r)
+                if isinstance(target, tuple) and target[0] is not None and target[1] in target[0].fences:
+                    full, why = True, 'full (thunk to %s)' % target[2]
+            self.fence_report[r] = why
+            self.fence_points |= points
+            if full:
+                self.fences.add(r)
+        self.asserts = vars_of(ASSERTS) & self.fences if os.path.basename(pe.path).lower() in ASSERT_IMAGES else set()
         self.target_sets = {}  # function begin -> [target RVAs]
         for fn, (targets, count) in TARGET_SETS.items():
             begin = self.byname.get('#' + fn, self.byname.get(fn))
@@ -392,6 +441,73 @@ class Scan:
             # every indirect call is a checked one: the checker's blr, then blr x11
             if len(checked) == count and len(others) == 2 * count:
                 self.target_sets[fb] = tgts
+
+    def thunk_target(self, rva):
+        """(scan, rva, 'dll!name') of the import an import thunk at rva jumps to, or None."""
+        ins = [self.code.get(rva + 4 * k) for k in range(3)]
+        if None in ins or ins[0][0] != 'adrp' or ins[1][0] != 'ldr' or ins[2] != ('br', 'x16'):
+            return None
+        slot = self.loaded_from(rva + 8, 'x16')
+        if slot not in self.imps:
+            return None
+        dll, name = self.imps[slot]
+        node = resolve_import(dll, name)
+        return None if isinstance(node, str) else node + ('%s!%s' % (dll, name),)
+
+    def drop_at(self, a):
+        """a is the mrs of a drop of the JIT's bits: mrs xN, fpcr; the mask 0x9f06 moved into a register within four
+        instructions either way; msr fpcr within the next eight."""
+        ins = self.code.get(a)
+        if not ins or ins[0] != 'mrs' or not ins[1].lower().replace(' ', '').endswith(',fpcr'):
+            return False
+        near = [self.code.get(a + 4 * k) for k in range(-4, 5)]
+        mask = any(i and i[0] == 'mov' and re.search(r'#(0x9f06|-0x9f07)\b', i[1]) for i in near)
+        after = [self.code.get(a + 4 * k) for k in range(1, 9)]
+        store = any(i and i[0] == 'msr' and i[1].lower().replace(' ', '').startswith('fpcr,') for i in after)
+        return mask and store
+
+    def verify_fence(self, rva):
+        """(fence points, full, why) for a function named as a fence. Fence points: the drops (drop_at) in its body.
+        Full: every path from rva to a return or out of the function passes one (calls are taken to return), so the
+        rest of the call runs with the native FPCR."""
+        if rva not in self.code:
+            return set(), False, 'no code'
+        fb, fe = self.extent(rva)
+        if fe == fb:
+            # a leaf without unwind data (vkd3d_squark_native_fpcr): up to 64 instructions from its entry
+            fb, fe = rva, rva + 4 * 64
+            if self.code[rva][0] in ('adrp', 'jmpq', 'b'):
+                return set(), False, 'a thunk, not a body (%s %s)' % self.code[rva]
+        points = {a for a in range(fb, fe, 4) if self.drop_at(a)}
+        if not points:
+            return set(), False, 'no mrs/msr fpcr drop in its body'
+        work, seen = [rva], set()
+        while work:
+            a = work.pop()
+            while True:
+                if a in seen or a in points:
+                    break
+                seen.add(a)
+                ins = self.code.get(a)
+                if ins is None or not fb <= a < fe:
+                    return points, False, 'a path leaves at %#x before a drop' % a
+                mn, ops = ins
+                if mn == 'brk' and ops in ('#0x1', '#0xf003'):
+                    break
+                if mn in ('ret', 'retaa', 'retab', 'br', 'braa', 'brab', 'braaz', 'brabz'):
+                    return points, False, 'a path reaches %#x %s before a drop' % (a, mn)
+                if mn == 'b' or mn.startswith('b.') or mn in CONDITIONAL:
+                    t = HEX.findall(ops)
+                    tr = int(t[-1], 16) - self.pe.base if t else None
+                    if mn == 'b':
+                        if tr is None:
+                            return points, False, 'unknown branch at %#x' % a
+                        a = tr
+                        continue
+                    if tr is not None:
+                        work.append(tr)
+                a += 4
+        return points, True, 'full'
 
     def extent(self, rva):
         i = bisect.bisect_right(self.begins, rva) - 1
@@ -472,7 +588,7 @@ class Scan:
         """Walk the code reachable from rva without entering calls. Returns (first bad instruction or None, edges):
         the callees of bl, of calls through the import table and of checked calls."""
         edges = []
-        if rva in self.sinks or rva in self.fences:
+        if rva in self.sinks:
             return None, edges
         work, seen, checked_x11 = [rva], set(), False
         scalar = vector = None  # the first instruction of each kind
@@ -486,7 +602,10 @@ class Scan:
                 if a in seen:
                     break
                 seen.add(a)
-                if a in self.sinks or a in self.fences:  # also when a tail call jumps there
+                if a in self.sinks or a in self.fence_points:  # also when a tail call jumps there
+                    break
+                if a in self.fences and a != rva:  # a tail call to a full fence: its prefix is checked there
+                    edges.append((self, a, '%#x' % a))
                     break
                 prev = a
                 ins = self.code.get(a)
@@ -547,6 +666,7 @@ class Scan:
                         if isinstance(node, str):
                             return node, edges
                         if node[1] in node[0].fences:
+                            edges.append(node + ('%s!%s' % (dll, name),))
                             break
                         edges.append(node + ('%s!%s' % (dll, name),))
                         if mn == 'br':
@@ -566,6 +686,7 @@ class Scan:
                     if t:
                         tr = int(t[-1], 16) - self.pe.base
                         if mn == 'bl' and tr in self.fences:
+                            edges.append((self, tr, '%#x' % tr))
                             break
                         if mn == 'bl':
                             edges.append((self, tr, '%#x' % tr))
@@ -591,7 +712,7 @@ class Scan:
         state, work = {entry: every}, [entry]
         while work:
             a = work.pop()
-            if a in self.sinks or a in self.fences or a not in self.code:
+            if a in self.sinks or a in self.fence_points or a not in self.code:
                 continue
             mn, ops = self.code[a]
             t = state[a]
@@ -603,6 +724,10 @@ class Scan:
                 first = FP_REG.match(ops.lstrip('{ ')) is not None
                 if mn in STORES or mn in COMPARES or not first:
                     writes, reads = [], regs
+                elif mn in LOADS and LANE_LIST.search(ops):
+                    # ld1 { v0.s }[1], [x0]: one lane written, the rest of each register stays as it was, mark included
+                    writes = reads = []
+                    kind = 'lane load'
                 elif mn in LOADS:
                     writes, reads = regs, []
                 else:
@@ -648,6 +773,11 @@ def resolve_import(dll, name, hops=0):
         img.exps = img.pe.exports()
     target = img.exps.get(name)
     if target is None:
+        # exported by the ARM64EC view only (ntdll's __chkstk_arm64ec, the stack probe of EC functions with big frames)
+        if img.hexps is None:
+            img.hexps = hybrid_exports(img.pe)
+        if name in img.hexps:
+            return (img, img.hexps[name])
         return 'import %s!%s: not exported' % (dll, name)
     if isinstance(target, str):
         if hops > 8:

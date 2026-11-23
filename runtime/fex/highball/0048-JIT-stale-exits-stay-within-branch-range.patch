@@ -1,0 +1,63 @@
+JIT: a unit's stale exits stay within branch range of its entries
+
+0046 puts a unit's stale exits (0040) in an exit area the thread takes from its code buffer, 64 KB at a time, and
+an entry point reaches its exit with a b (+-128 MB, SetStaleEntry, which leaves the entry a nop when the exit is out
+of range). Every shared code buffer is at most 128 MB (MAX_CODE_SIZE), so the distance always fits there. A private
+buffer (Highball's HB_FEX_PRIVATE_CHURN, sized by HB_FEX_PRIVATE_MB up to 2 GB) is filled by its thread alone: an
+area claimed early stays in use until its 64 KB are full, and the units compiled meanwhile can be more than 128 MB
+further on. An erased unit's entry then kept its nop and ran its old code.
+
+ClaimStaleExitSpace takes the unit's place and size and claims the next area next to the unit when the current one
+is out of reach for any entry-exit pair. In a buffer of 128 MB or less the check never fires (no change by default).
+
+Test (squark records 25.87): a build where a branch reaches 256 KB and an area is 2 MB, smc-subpage S9: 3,031 stale
+calls of 10,000 without this check, 0 with it.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -942,10 +942,21 @@ bool Arm64JITCore::StaleExitsInline() {
+ // from the buffer's allocator and fills it unit by unit; a new buffer (the thread moved to another generation, or
+ // this call filled the current one) or a full area starts the next. The areas are not registered as blocks: a host PC
+ // there is in the code buffer but in no block, and nothing in an exit can fault.
+-uint8_t* Arm64JITCore::ClaimStaleExitSpace(size_t Size) {
++// Every entry of the unit (UnitBegin, UnitSize bytes) must reach every one of its exits with a b (+-128 MB,
++// SetStaleEntry). A buffer of at most 128 MB (the shared ones, MAX_CODE_SIZE) always does; a private one can be
++// bigger (Highball's HB_FEX_PRIVATE_MB) and is filled by its thread alone, so an area claimed long ago can be out of
++// range: the next area is claimed next to the unit then.
++uint8_t* Arm64JITCore::ClaimStaleExitSpace(size_t Size, const uint8_t* UnitBegin, size_t UnitSize) {
+   constexpr size_t AreaSize = 64 * 1024;
++  constexpr int64_t Reach = int64_t {1} << 27;
+   Size = FEXCore::AlignUp(Size, 16);
+-  if (StaleExitBuffer.lock() != CurrentCodeBuffer || static_cast<size_t>(StaleExitEnd - StaleExitCursor) < Size) {
++  const auto InReach = [&] {
++    // the farthest pairs: the last exit from the first entry, the first exit from the last entry
++    const auto Cursor = reinterpret_cast<int64_t>(StaleExitCursor);
++    const auto Begin = reinterpret_cast<int64_t>(UnitBegin);
++    return Cursor + static_cast<int64_t>(Size) - 4 - Begin < Reach && Cursor - (Begin + static_cast<int64_t>(UnitSize) - 4) >= -Reach;
++  };
++  if (StaleExitBuffer.lock() != CurrentCodeBuffer || static_cast<size_t>(StaleExitEnd - StaleExitCursor) < Size || !InReach()) {
+     const size_t Area = std::max(Size, AreaSize);
+     const auto Allocated = AllocateCodeBufferInSharedCache(Area);
+     StaleExitBuffer = CurrentCodeBuffer;
+@@ -1375,7 +1386,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+     uint8_t* StaleExitsDest = nullptr;
+     while (StaleExitsSize) {
+       const auto UnitBuffer = CurrentCodeBuffer;
+-      StaleExitsDest = ClaimStaleExitSpace(StaleExitsSize);
++      StaleExitsDest = ClaimStaleExitSpace(StaleExitsSize, AllocatedInfo.BufferAllocationOffset, CodeData.Size);
+       if (CurrentCodeBuffer == UnitBuffer) {
+         break;
+       }
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -160,7 +160,7 @@ private:
+   // squark: the exit stubs live outside their units, in areas this thread takes from the code buffer
+   // (JIT.cpp, ClaimStaleExitSpace); SQUARK_FEX_STALE_EXIT_INLINE=1 keeps them inside the unit
+   static bool StaleExitsInline();
+-  uint8_t* ClaimStaleExitSpace(size_t Size);
++  uint8_t* ClaimStaleExitSpace(size_t Size, const uint8_t* UnitBegin, size_t UnitSize);
+   std::weak_ptr<CodeBuffer> StaleExitBuffer;
+   uint8_t* StaleExitCursor {};
+   uint8_t* StaleExitEnd {};

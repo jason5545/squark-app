@@ -1,0 +1,20 @@
+Decoder: the JIT pool join check stops after a negative answer
+
+0047's JoinsLiveEntry looks the address up in the shared lookup cache under its read lock before it asks, once per
+unit, whether the unit's entry is in a JIT engine's code pool. A unit in writable code outside any pool (JoinPool 0
+after the first live entry) took that lock and lookup again for every later instruction, branch target and call
+return. It returns at once now (squark records 25.87).
+
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1308,7 +1308,8 @@ bool Decoder::InstCanContinue() const {
+ // MaxInstPerBlock: the same code was translated once per entry, and a write fault on any of its pages threw all of it
+ // away. Ends only where the translation is live in this thread's code buffer, so it is reached through a linked exit.
+ bool Decoder::JoinsLiveEntry(uint64_t Address) {
+-  if (!JoinCandidate || Address == EntryPoint) {
++  // JoinPool 0: this unit's entry is known not to be in a JIT pool, no lookup under the map's lock for the rest of it
++  if (!JoinCandidate || JoinPool == 0 || Address == EntryPoint) {
+     return false;
+   }
+   {

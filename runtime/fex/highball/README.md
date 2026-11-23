@@ -94,6 +94,26 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
   path now. `msvcrt_get_thread_data` calls it when a thread's data cannot be allocated, which had kept everything
   that touches errno or the locale off the list: 380 more functions of ucrtbase and 187 of msvcrt (`_errno`,
   `calloc`, `rand`, `isalpha`, `isdigit`, `isspace`, `strtok`, ...). The table: 4864 -> 5514 functions.
+  One exception to "the same low lane": with MXCSR's FTZ set and DAZ clear, AH makes FZ flush only results, while
+  without AH FZ flushes denormal inputs too. So under FTZ alone a denormal argument used to be read as zero and is now
+  read as it is, which is what x86 does with DAZ clear: `sqrt(4.9e-324)` 0 -> 2.2e-162, `_logb` of a denormal -inf ->
+  -1024, the bits of `log10` and `pow(x, 0.5)` now those of macOS's libm. 16 of ucrtbase's functions and 11 of msvcrt's
+  give other values in mathsweep's `ftzonly` mode, some with another errno count; every other mode is unchanged
+  (squark records 25.87).
+  Since 11/23 (squark records 25.87) a fence is checked, not taken by name: a function named in `fpcrscan.py`'s
+  `FENCES` or `ASSERTS` ends a path only when its own body drops the bits (`mrs`, the 0x9f06 mask, `msr fpcr`) on
+  every path from its entry, or when it is an import thunk to such a function; the walk stops at the `mrs`, so the
+  code before it is checked too. A build without Wine's 0070, 0073 or 0074 gets no fences from them: on the 11/15
+  DLLs without 0074, ucrtbase 1111 -> 731 and msvcrt 515 -> 330. `_amsg_exit`, `_assert` and `_wassert` are fences
+  through Wine patch 0074. The scan also reads an ARM64X image's ARM64EC import lists and exports now (ntdll's
+  `__chkstk_arm64ec`, the stack probe of EC functions with big frames, only exists there), and a lane load
+  (`ld1 { v0.s }[1]`) keeps what a register's other lanes were marked with. The table on 11/23: 5385 functions
+  (ntdll 1758, kernelbase 868, kernel32 898, ucrtbase 974 with 43 scalar, msvcrt 514 with 32, d3d12core 371,
+  d3d12 2). The 166 functions ucrtbase lost and msvcrt's 3 are copies in the images' ARM64 view, which x64 code in an
+  ARM64EC process never calls (their `_amsg_exit` has no drop: 0074 is for ARM64EC); 40 functions are new, the ones
+  a call through an import only the ARM64EC view lists kept out: `__chkstk_arm64ec` (`fwrite`, `fputs`, `fflush`,
+  `fseek`, `perror`, `_write`, ...) and ntdll's `RtlGetEnabledExtendedFeatures`, `RtlLocateExtendedFeature`, ...
+  (kernelbase's XState functions, `Wow64GetThreadContext`).
 - `0045`: a return whose call-return stack prediction holds falls through to its `ret`. The L1 lookup for the other
   case (eight instructions) sat between the compare and the `ret`, and every return branched over it; it is now
   emitted after the unit's code, the same instructions ending in the same `ret`. `SQUARK_FEX_RET_LOOKUP_INLINE=1`
@@ -122,8 +142,22 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
   inline cache stubs jump back into functions; each unit used to decode on to `MaxInstPerBlock` from each of them.
   The A380X's SystemsHost cold (Bun, 300 frames): pool instructions translated 78.3 M -> 1.33 M, code buffer clears
   10 -> 2, the 300 frames 24.5-29.6 s -> 1.64-1.68 s, longest frame 6.1-6.9 s -> 332-365 ms (squark records 25.84).
-  `SQUARK_FEX_JITPOOL_JOIN=0` decodes as before; `=2` joins in any writable code (measuring only). Not yet measured
-  enough: the cost after the gauges have settled (two interleaved rounds of the 24 gauges, noisy).
+  `SQUARK_FEX_JITPOOL_JOIN=0` decodes as before; `=2` joins in any writable code (measuring only). The cost after
+  the gauges have settled, three interleaved rounds of the 24 gauges against `=0` on the same DLL (a busy machine):
+  the sum of frame medians 3.638 -> 3.884 ms (1.068), most of it in ExtrasHost, SystemsHost, an RMP and EWD;
+  SystemsHost's last 100 of 1,200 frames 0.29 -> 0.38 ms. All 23 gauges cold, 300 frames: 42.5 -> 14.9 s (squark
+  records 25.87).
+- `0048`: a unit's stale exits stay within branch range of its entries. 0046's exit areas are 64 KB, taken from the
+  thread's code buffer, and an entry reaches its exit with a `b` (+-128 MB); `SetStaleEntry` leaves the entry a nop
+  when the exit is out of range, and the erased unit then runs. Shared code buffers are at most 128 MB, so this only
+  happens in a private buffer bigger than that (Highball's `HB_FEX_PRIVATE_CHURN` with `HB_FEX_PRIVATE_MB` over 128,
+  filled by one thread). `ClaimStaleExitSpace` takes the unit's place and claims the next area next to it when the
+  current one is out of reach; it never fires in a buffer of 128 MB or less. A test build with a 256 KB branch range
+  and 2 MB areas: `tools/smc-subpage` S9 3,031 stale calls of 10,000 without the check, 0 with it (squark records
+  25.87).
+- `0049`: 0047's `JoinsLiveEntry` returns at once when the unit's entry is known not to be in a JIT pool, instead of
+  looking the address up in the shared lookup cache under its lock for every later instruction of that unit (squark
+  records 25.87).
 
 Measured on Apple M5 Max: the call/return path of call-dense code is bound by its stores and the memory-ordering
 flushes around them, not by instruction count, so 0035-0038 cut instructions without cutting cycles there.

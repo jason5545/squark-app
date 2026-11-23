@@ -218,3 +218,11 @@ commit on 11.21):
   scalar math functions of ucrtbase and msvcrt without FPCR leaving the JIT's mode. Their error path, `math_error`,
   calls the program's matherr handler (any code) and sets errno; it now drops AH, NEP and the trap enables first when
   any is set, as the debug output entry points do since 0070. One `mrs` and a branch for every other caller.
+- `0074-msvcrt-fatal-error-paths-drop-FEX-JIT-FPCR-bits.patch`: goes with FEX patch 0043. fpcrscan.py ends a path
+  at the C runtime's fatal error entry points `_amsg_exit`, `_assert` and `_wassert` (msvcrt_get_thread_data calls
+  `_amsg_exit` when a thread's data cannot be allocated, which is what lets `_errno`, the ctype functions,
+  `_stricmp`, `calloc` and `rand` be listed; vkd3d-proton's release build keeps its asserts). What they run next
+  (a message box, console output, the program's `_aexit_rtn`, `raise`) is not checked, and ran with the JIT's bits
+  still set. They now drop AH, NEP and the trap enables (0x9f06) first thing, like `math_error`. The `mrs` and `msr`
+  are written into each function's own body (a macro), because fpcrscan.py now treats a function as a fence only
+  when its body has both (squark records 25.87).

@@ -1,0 +1,60 @@
+Squark: msvcrt: _amsg_exit, _assert and _wassert drop FEX's JIT FPCR bits first
+
+FEX patch 0043 lets x64 code call checked native functions without FPCR leaving the JIT's mode. fpcrscan.py
+(squark-app runtime/fex) ends a path at the C runtime's fatal error entry points: msvcrt_get_thread_data calls
+_amsg_exit when a thread's data cannot be allocated, which is what lets _errno, the ctype functions, _stricmp, calloc
+and rand be listed, and vkd3d-proton's release build keeps its asserts. Those entry points then run message boxes,
+console output, the program's _aexit_rtn and raise, which the check does not follow, with the JIT's bits still set.
+They now drop AH, NEP and the trap enables (0x9f06) first thing, like math_error (0073) and the debug output entry
+points (0070); the mrs and msr are in each function's own body (a macro), where fpcrscan.py checks for them before it
+treats a function as a fence. One mrs and a branch for every other caller, on paths that end the process.
+
+diff --git a/dlls/msvcrt/exit.c b/dlls/msvcrt/exit.c
+--- a/dlls/msvcrt/exit.c
++++ b/dlls/msvcrt/exit.c
+@@ -32,6 +32,21 @@ WINE_DEFAULT_DEBUG_CHANNEL(msvcrt);
+ #define LOCK_EXIT   _lock(_EXIT_LOCK1)
+ #define UNLOCK_EXIT _unlock(_EXIT_LOCK1)
+ 
++/* squark 0074: FEX patch 0043 lets x64 code call native functions that reach these fatal paths (msvcrt_get_thread_data
++ * calls _amsg_exit when a thread's data cannot be allocated) without leaving the JIT's FPCR: AH, NEP and the trap
++ * enables armed from MXCSR (0x9f06). What follows (message boxes, console output, the program's _aexit_rtn, raise) is
++ * any code, so drop them first, as math_error (0073) and the debug output (0070) do. A macro, not a function: the mrs
++ * and msr must be in each function's own body, where fpcrscan.py looks for them. */
++#ifdef __arm64ec__
++#define NATIVE_FPCR() do { \
++    unsigned __int64 fpcr_; \
++    __asm__ __volatile__( "mrs %0, fpcr" : "=r" (fpcr_) ); \
++    if (fpcr_ & 0x9f06) __asm__ __volatile__( "msr fpcr, %0" : : "r" (fpcr_ & ~(unsigned __int64)0x9f06) ); \
++} while (0)
++#else
++#define NATIVE_FPCR() do { } while (0)
++#endif
++
+ static _purecall_handler purecall_handler = NULL;
+ 
+ static _onexit_table_t MSVCRT_atexit_table;
+@@ -232,6 +247,7 @@ static void DoMessageBox(const char *lead, const char *message)
+  */
+ void CDECL _amsg_exit(int errnum)
+ {
++  NATIVE_FPCR();
+   TRACE("(%d)\n", errnum);
+ 
+   if ((MSVCRT_error_mode == _OUT_TO_MSGBOX) ||
+@@ -297,6 +313,7 @@ unsigned int CDECL _set_abort_behavior(unsigned int flags, unsigned int mask)
+  */
+ void DECLSPEC_NORETURN CDECL _wassert(const wchar_t* str, const wchar_t* file, unsigned int line)
+ {
++  NATIVE_FPCR();
+   ERR("(%s,%s,%d)\n", debugstr_w(str), debugstr_w(file), line);
+ 
+   if ((MSVCRT_error_mode == _OUT_TO_MSGBOX) ||
+@@ -320,6 +337,7 @@ void DECLSPEC_NORETURN CDECL _assert(const char* str, const char* file, unsigned
+ {
+     wchar_t strW[1024], fileW[1024];
+ 
++    NATIVE_FPCR();
+     mbstowcs(strW, str, 1024);
+     mbstowcs(fileW, file, 1024);
+ 
