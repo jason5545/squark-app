@@ -514,8 +514,8 @@ class Scan:
         gprs = lambda text: {int(g) for g in re.findall(r'\b[wx](\d+)\b', text)}
 
         def base_written(i):
-            # pre-index (!) or post-index ([xN], #imm) addressing writes the base register back
-            m = re.search(r'\[\s*([wx]\d+|sp)\b[^\]]*\](!|\s*,\s*#)', i[1])
+            # pre-index (!) or post-index ([xN], #imm or [xN], xM) addressing writes the base register back
+            m = re.search(r'\[\s*([wx]\d+|sp)\b[^\]]*\](!|\s*,)', i[1])
             return {num(m.group(1))} - {None} if m else set()
 
         val = {}
@@ -527,8 +527,8 @@ class Scan:
             o = ops(p)
             if p[0] == 'mov' and len(o) == 2 and o[1] in ('#0x9f06', '#-0x9f07'):
                 val[num(o[0])] = 'mask' if o[1] == '#0x9f06' else 'notmask'
-            elif p[0].startswith('st'):
-                for r in base_written(p):  # a store writes no register but a written-back base
+            elif p[0] in ('str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp', 'stnp'):
+                for r in base_written(p):  # a plain store writes no register but a written-back base
                     val.pop(r, None)
             elif p[0] not in READS_ONLY:
                 # anything else may write any register it names (ldp's second destination, a load's written-back
