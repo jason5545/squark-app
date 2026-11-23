@@ -118,7 +118,7 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
   Council round 2 (same day): a drop must be the one shape the compiler makes of Wine's code (`mrs xF`; optionally
   `tst xF` with 0x9f06 and a `b.eq` past the `msr`; `and` with ~0x9f06 or `bic` with 0x9f06; `msr fpcr` of that
   result) and the body may not write FPCR anywhere else, so a drop with the `and` missing, the branch inverted, the
-  read value written back unchanged, or the caller's value put back before a return is no fence. Exports and imports
+  read value written back unchanged, or the caller's value put back before a return is no fence. Council round 3: nothing but integer register moves (`mov xA, xB` or `#imm`) may come between the `mrs` and the `msr`, so another flag-setting instruction before the `b.eq` (`cmp`, `adds`), a floating-point one run with the JIT's bits, or a load overwriting a mask (`ldp`'s second destination, a written-back base) is no fence either; before the `mrs`, any instruction but a store forgets every register it names and a store its written-back base. The 30 drops of this build are as before and the table byte for byte the same. Exports and imports
   resolve to the ARM64EC view's function first (by the CHPE code map): the ARM64 view's export of a name can be other
   code (ntdll's `_setjmpex`: ARM64 code at one RVA, the EC one at another with an indirect call it can't follow, which
   kept ucrtbase's and msvcrt's `_setjmp` and `_setjmpex` on the list through their imports), and the table holds no

@@ -502,8 +502,8 @@ class Scan:
 
     def drop_at(self, a):
         """The address of the msr when a is the mrs of a drop of the JIT's bits, else None. The one shape accepted,
-        instruction by instruction in a straight line from a (other instructions in between may not touch the
-        registers involved): mrs xF, fpcr; optionally tst xF, xM with xM holding 0x9f06 and a b.eq to the instruction
+        instruction by instruction in a straight line from a, with nothing in between but integer register moves (mov
+        xA, xB or #imm; not into a register involved): mrs xF, fpcr; optionally tst xF, xM with xM holding 0x9f06 and a b.eq to the instruction
         after the msr (it skips the drop only when those bits are already clear); and xD, xF, xN with xN holding
         ~0x9f06, or bic xD, xF, xM; msr fpcr, xD. The mask registers may be set before a (mov #0x9f06, #-0x9f07)."""
         ins = self.code.get(a)
@@ -511,6 +511,13 @@ class Scan:
             return None
         num = lambda r: int(r[1:]) if re.fullmatch(r'[wx]\d+', r) else None
         ops = lambda i: [x.strip() for x in i[1].split(',')]
+        gprs = lambda text: {int(g) for g in re.findall(r'\b[wx](\d+)\b', text)}
+
+        def base_written(i):
+            # pre-index (!) or post-index ([xN], #imm) addressing writes the base register back
+            m = re.search(r'\[\s*([wx]\d+|sp)\b[^\]]*\](!|\s*,\s*#)', i[1])
+            return {num(m.group(1))} - {None} if m else set()
+
         val = {}
         for k in range(-8, 0):  # the masks moved before the mrs, in a straight line, not written again since
             p = self.code.get(a + 4 * k)
@@ -520,8 +527,14 @@ class Scan:
             o = ops(p)
             if p[0] == 'mov' and len(o) == 2 and o[1] in ('#0x9f06', '#-0x9f07'):
                 val[num(o[0])] = 'mask' if o[1] == '#0x9f06' else 'notmask'
-            elif p[0] not in READS_ONLY and not p[0].startswith('st') and o and num(o[0]) is not None:
-                val.pop(num(o[0]), None)
+            elif p[0].startswith('st'):
+                for r in base_written(p):  # a store writes no register but a written-back base
+                    val.pop(r, None)
+            elif p[0] not in READS_ONLY:
+                # anything else may write any register it names (ldp's second destination, a load's written-back
+                # base, ...): forget them all
+                for r in gprs(p[1]):
+                    val.pop(r, None)
         val[num(ops(ins)[0])] = 'fpcr'
         tested = skip = None
         for k in range(1, 9):
@@ -549,12 +562,16 @@ class Scan:
             if mn == 'mov' and len(o) == 2 and o[1] in ('#0x9f06', '#-0x9f07'):
                 val[num(o[0])] = 'mask' if o[1] == '#0x9f06' else 'notmask'
                 continue
-            if mn.startswith('b') or mn in CONDITIONAL or mn in ('ret', 'br', 'blr', 'svc'):
-                return None  # any other branch in between
-            if mn in READS_ONLY or mn.startswith('st'):
-                continue
-            if o and num(o[0]) is not None:  # writes a register: whatever it held is gone
+            if mn == 'mov' and len(o) == 2 and num(o[0]) is not None and \
+                    (num(o[1]) is not None or o[1] in ('wzr', 'xzr') or o[1].startswith('#')):
+                # an integer register moved or set (the compiler schedules argument moves in here): it sets no flags
+                # and does no floating point; its destination no longer holds what it held
                 val.pop(num(o[0]), None)
+                continue
+            # Nothing else is accepted between the mrs and the msr: another flag-setting instruction would change what
+            # the b.eq tests, a floating-point one would run with the JIT's bits still set, a load could overwrite a
+            # mask through a second destination or a written-back base (council round 3, 11/23).
+            return None
         return None
 
     def verify_fence(self, rva):
