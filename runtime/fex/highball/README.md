@@ -18,8 +18,12 @@ The switches for programs that rewrite their own code (`HB_FEX_*`) are off unles
 ## Ours (squark), on top of Highball's series
 
 Measured on squark's `tools/wasm-bench` FBW A380X systems benchmark (Rust to WebAssembly, wasm2c, x64),
-the stand-in for the WebAssembly gauges of Microsoft Flight Simulator's add-on aircraft. Highball's
-upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start at `0035`.
+the stand-in for the WebAssembly gauges of Microsoft Flight Simulator's add-on aircraft. `0034` is
+Highball's (12/23, as it is upstream): the one writer of a code buffer that `0033` left outside `HB_FEX_MAPJIT=1`'s
+write window; ours start at `0035`. With `HB_FEX_MAPJIT=1` (Wine `0052`, FEX `0033`) the code buffers are MAP_JIT memory
+and a translation costs no page faults: the A380X's 24 instruments run their first 300 frames in 4.7 s instead of 7.8
+and load in 14.7 s instead of 20.8 (squark records 25.89). Every new writer of a code buffer has to sit between
+`HbJitWrite(true)` and `HbJitWrite(false)`, and nothing in between may run translated code.
 
 - `0035`: the entry of a block a call returns to stores the block header but skips the suspend check;
   the callee's entry made one. -1% host instructions.
@@ -169,6 +173,12 @@ upstream has a `0034` of its own (MAP_JIT backfill), not taken here; ours start 
 - `0049`: 0047's `JoinsLiveEntry` returns at once when the unit's entry is known not to be in a JIT pool, instead of
   looking the address up in the shared lookup cache under its lock for every later instruction of that unit (squark
   records 25.87).
+- `0050`: a reservation without a commit is not executable memory (FEX `ba800514b`, 11/16, on the paths Highball's series
+  rewrote; ARM64EC and WoW64). JavaScriptCore reserves its whole JIT pool PAGE_EXECUTE_READWRITE and commits it as it
+  grows. The decoder looked past the end of the committed part, the read faulted inside the compile, and
+  `HandleRWXAccessViolation` waited exclusive for the `CodeInvalidationMutex` the compile held shared: a deadlock of the
+  thread with itself that stops every other thread too. The A380X's instruments hung in about 1 load of 80, squark's
+  `tools/decode-end/decodeend.exe` every time; none after (squark records 25.90).
 
 Measured on Apple M5 Max: the call/return path of call-dense code is bound by its stores and the memory-ordering
 flushes around them, not by instruction count, so 0035-0038 cut instructions without cutting cycles there.

@@ -226,3 +226,13 @@ commit on 11.21):
   still set. They now drop AH, NEP and the trap enables (0x9f06) first thing, like `math_error`. The `mrs` and `msr`
   are written into each function's own body (a macro), because fpcrscan.py now treats a function as a fence only
   when its body has both (squark records 25.87).
+- `0075-msync-wake-as-many-as-released.patch`: a release wakes as many sleepers as it frees units, and makes no
+  kernel call when nobody sleeps on the object. `0069` still woke everyone for more than one unit, on the word of a
+  measurement with busy workers; in the simulator's cockpit most of the 17 workers sleep, the main thread frees
+  mostly 2 units, 5,500 times a second, and paid 31 us a call to wake all of them (13 % of its time, squark records
+  25.89). The objects now count the threads asleep on their address (half of the old `multiple_waiters`; ntdll and
+  the wineserver have to come from the same build). The count is the address's: never reset it when a slot gets a
+  new object, a thread may still be asleep there. squark's harness `jobwake` (a replay of the simulator's own
+  releases): 15.4 -> 7.5 us a release, process CPU -9 %. `SQUARK_MSYNC_DIRECT_WAKES=1` (off by default) lets the
+  release wake one thread and the woken ones the rest: 3.1 us, the last unit taken 6 us later (median).
+  `SQUARK_MSYNC_WAKE_ALL=1` still wakes everyone.

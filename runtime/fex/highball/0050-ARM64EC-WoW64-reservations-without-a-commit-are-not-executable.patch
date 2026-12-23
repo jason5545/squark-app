@@ -1,0 +1,68 @@
+From: jason5545 <jason5545@users.noreply.github.com>
+Subject: [PATCH] ARM64EC, WoW64: a reservation without a commit is not executable
+
+FEX tracked the protection of every NtAllocateVirtualMemory, a bare MEM_RESERVE included. JavaScriptCore reserves its
+JIT pool in one piece (1 GB, PAGE_EXECUTE_READWRITE) and commits it as it grows, so the whole gigabyte counted as
+executable read-write memory. The multiblock decoder looks at the fall-through of a conditional jump; when that is the
+first page past the committed part, the check of the executable range lets it, and the read faults inside the
+compile. The compile holds CodeInvalidationMutex shared, HandleRWXAccessViolation takes the address for guest RWX
+memory and waits for the same mutex exclusive: the thread waits for itself, for good, and every other thread stops at
+its next translation or block link.
+
+The A380X's instruments in Bun hung like that in about 1 run of 80 while loading (0 % CPU, all threads asleep; the lock
+read 0x40010001: one reader, one writer waiting, and the writer's own stack had CompileBlock below the fault). squark's
+tools/decode-end/decodeend.exe does it every time. In Microsoft Flight Simulator Coherent GT runs the same engine with
+its pool at the same address.
+
+FEX fixed the tracking upstream in ba800514b (2026-11-16, "Stop tracking reserve only allocations"), for its cost; this
+is that change on the paths Highball's series rewrote. The commits bring their protection themselves.
+---
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1703,6 +1703,13 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+     return;
+   }
+ 
++  // squark (FEX ba800514b, which stops the tracking for its cost): a reservation without a commit is no memory yet, its
++  // protection says nothing about what can run there; each commit brings its own. With the whole of a JIT pool's reservation
++  // counted executable (JavaScriptCore: 1 GB reserved PAGE_EXECUTE_READWRITE, committed as it grows), the decoder looked
++  // past the end of the committed part. The read faulted inside the compile, which holds CodeInvalidationMutex shared, and
++  // HandleRWXAccessViolation waited for it exclusive: the thread hung for good, and every other one behind it.
++  const bool Tracked = !(Type & (MEM_RESET | MEM_RESET_UNDO)) && (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE;
++
+   if (!After) {
+     const bool Fresh = !Address || (Type & MEM_RESERVE);
+     HbBeforeMemoryCall(GetCPUArea().ThreadState(),
+@@ -1710,14 +1717,14 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+                                           InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address),
+                                                                                           static_cast<uint64_t>(Size), Prot, Fresh)));
+   } else if (HbAfterMemoryCallSkipped(GetCPUArea().ThreadState())) {
+-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO)) &&
++    if (!Status && Tracked &&
+         !InvalidationTracker->MemoryCallCannotConcernCode(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, false)) {
+       std::scoped_lock Lock(ThreadCreationMutex);
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, GetCPUArea().ThreadState());
+     }
+   } else {
+     // MEM_RESET(_UNDO) ignores the passed permissions
+-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
++    if (!Status && Tracked) {
+       HbTrackerTimer Timer {GetCPUArea().ThreadState()};
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot, GetCPUArea().ThreadState());
+     }
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -943,8 +943,9 @@ void BTCpuNotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot,
+   if (!After) {
+     ThreadCreationMutex.lock();
+   } else {
+-    // MEM_RESET(_UNDO) ignores the passed permissions
+-    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO))) {
++    // MEM_RESET(_UNDO) ignores the passed permissions; a reservation without a commit is no memory yet (squark, FEX ba800514b;
++    // see NotifyMemoryAlloc in ARM64EC/Module.cpp)
++    if (!Status && !(Type & (MEM_RESET | MEM_RESET_UNDO)) && (Type & (MEM_COMMIT | MEM_RESERVE)) != MEM_RESERVE) {
+       InvalidationTracker->HandleMemoryProtectionNotification(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), Prot);
+     }
+     ThreadCreationMutex.unlock();

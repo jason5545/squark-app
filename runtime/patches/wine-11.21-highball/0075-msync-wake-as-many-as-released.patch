@@ -1,0 +1,260 @@
+Squark: msync wakes as many sleepers as a release frees, and makes no call when nobody sleeps (records 25.89)
+
+0069 woke one thread for a release of one unit and still every sleeper for more than one, because a wake call
+seemed to cost the releasing thread the same for one thread or all. That was measured with workers that were
+awake. In the simulator most of the 17 workers are asleep: a wait recording of the A380X cockpit (40 FPS, 11/16)
+has the main thread releasing the workers' semaphore 5,500 times a second, mostly 2 units, 31 us a call with 17
+sleepers and 2-3 us with none to three. The calls took 13 % of the main thread's time, and the workers 18 % of
+theirs to wake up for nothing and sleep again (__ulock_wait2 in a Time Profiler recording).
+
+- Every object counts the threads sleeping on its address (sleepers, half of what multiple_waiters used; the
+  struct stays 16 bytes, the wineserver has the same layout). A thread adds itself before the kernel compares
+  the value, a release changes the value before it reads the count, with a full barrier on both sides: either
+  the release sees the sleeper or the kernel sees the new value and doesn't put the thread to sleep.
+- The count belongs to the address, not to the object. The wineserver must not reset it when it gives the slot
+  to a new object: a thread still asleep there takes itself off later, and a count that is one too low is a lost
+  wake-up. A terminated thread stays counted; that costs wake calls that find nobody.
+- signal_waiters makes no call without sleepers, wakes all with one call when there are at least as many units
+  as sleepers (manual-reset events and PulseEvent included), otherwise one thread per unit.
+- SQUARK_MSYNC_DIRECT_WAKES=<n> (off by default): a semaphore release wakes at most n itself, and a thread that
+  was woken and took a unit wakes up to two more while units and sleepers are left. Cheaper still for the
+  releasing thread, but the last unit is taken later, and a thread suspended right after its wake-up holds up
+  the ones behind it.
+- NtQuerySystemTime only for a relative timeout; every wait called it.
+
+squark's harness module jobwake replays that recording: main thread's release 15.4 -> 7.5 us on average (2 units
+16.4 -> 3.6 us), 95 -> 47 ms in them per second of its own work, process CPU -9 %; with DIRECT_WAKES=1 3.1 us and
+19 ms. tools/msync-test: wakemany (new), wakepass, waitall, termwait and Wine's own tests as before.
+
+---
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 04abf4c..75be3ff 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -173,13 +173,19 @@ static inline mach_msg_return_t mach_msg2( mach_msg_header_t *data, uint64_t opt
+ #undef MACH_MSG2_SHIFT_ARGS
+ }
+ 
++/* Squark: sleepers counts the threads that sleep on the object's address in msync_wait_single, or
++ * are about to, or were woken and have not run yet. It belongs to the address, not to the object:
++ * the wineserver does not reset it when it hands the slot to a new object, because a thread may
++ * still be asleep there when its object is closed, and it takes itself off when it leaves. A
++ * terminated thread stays counted, which only costs wake calls that find nobody. */
+ struct semaphore
+ {
+     int count;
+     int max;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;
+ };
+ C_ASSERT(sizeof(struct semaphore) == 16);
+ 
+@@ -189,7 +195,8 @@ struct event
+     int unused;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;
+ };
+ C_ASSERT(sizeof(struct event) == 16);
+ 
+@@ -199,7 +206,8 @@ struct mutex
+     int count;  /* recursion count */
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;
+ };
+ C_ASSERT(sizeof(struct mutex) == 16);
+ 
+@@ -301,6 +309,7 @@ static inline void server_remove_wait( unsigned int msgh_id, const int *objs, vo
+ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
+                                           ULONGLONG *end, int tid )
+ {
++    short *sleepers = &((struct semaphore *)obj_shm)->sleepers;
+     int ret, val = 0;
+     ULONGLONG ns_timeleft = 0;
+ 
+@@ -321,7 +330,13 @@ static inline NTSTATUS msync_wait_single( int obj, void *obj_shm,
+             ns_timeleft = update_timeout( *end ) * 100;
+             if (!ns_timeleft) return STATUS_TIMEOUT;
+         }
++        /* Squark: be counted before the kernel compares the value; signal_waiters changes the value
++         * before it reads the count. With a full barrier on both sides, either it sees this thread
++         * and wakes it, or the kernel sees the new value and doesn't put this thread to sleep. */
++        __atomic_add_fetch( sleepers, 1, __ATOMIC_SEQ_CST );
++        __atomic_thread_fence( __ATOMIC_SEQ_CST );
+         ret = ulock_wait( UL_COMPARE_AND_WAIT_SHARED | ULF_NO_ERRNO, obj_shm, val, ns_timeleft );
++        __atomic_sub_fetch( sleepers, 1, __ATOMIC_SEQ_CST );
+     } while (ret == -EINTR || ret == -EFAULT);
+ 
+     if (ret == -ETIMEDOUT)
+@@ -656,7 +671,7 @@ void msync_init(void)
+  * __ulock_wait on the object itself. Waking every one of them for each ReleaseSemaphore(1),
+  * SetEvent on an auto-reset event or ReleaseMutex let one take it and sent the others back to
+  * sleep: with 17 workers on one semaphore, 16 wasted wake-ups per job (records 25.72, 25.73).
+- * A release of more than one still wakes all of them (see signal_waiters).
++ * A release of n wakes n, and nobody when nobody sleeps (see signal_waiters).
+  *
+  * A wake without ULF_WAKE_ALL picks one thread that is still queued on the address and returns
+  * ENOENT when there is none. The kernel takes a thread off the queue for exactly one reason
+@@ -683,6 +698,19 @@ static int msync_wake_all(void)
+     return cached;
+ }
+ 
++static unsigned int msync_direct_wakes(void)
++{
++    static unsigned int cached;
++
++    if (!cached)
++    {
++        const char *env = getenv( "SQUARK_MSYNC_DIRECT_WAKES" );
++        int n = env ? atoi( env ) : 0;
++        cached = n > 0 ? n : ~0u;
++    }
++    return cached;
++}
++
+ /* wake one thread sleeping on the object itself; 0 if none was */
+ static inline int wake_one( void *shm )
+ {
+@@ -693,15 +721,26 @@ static inline void signal_waiters( void *shm, unsigned int shm_idx, unsigned int
+ {
+     __thread static mach_msg_header_t send_header;
+     struct event *event_obj = (struct event *)shm;
+-
+-    /* One wake call costs the releasing thread the same whether it wakes one thread or all of them,
+-     * and n calls cost it n times as much: a ReleaseSemaphore(7) that woke 7 one by one took 3.7 µs
+-     * against 0.7 µs (MSFS 2024's main thread releases ~145 times a frame). So only a release of
+-     * one wakes one; more than that wakes all, as before. */
+-    if (wake_count != 1 || msync_wake_all())
++    short sleepers;
++
++    /* The releasing thread pays about 1.7 us for every thread it wakes, and MSFS 2024's main thread
++     * releases 5,500 times a second, mostly 2 units, with most of the 17 workers asleep: waking all
++     * of them took 23 us a call, 13 % of that thread's time, and sent about 12 back to sleep each
++     * time (records 25.89). So wake as many as there are units, and make no call at all when nobody
++     * sleeps, which is what a release to busy workers finds. */
++    __atomic_thread_fence( __ATOMIC_SEQ_CST );
++    sleepers = __atomic_load_n( &event_obj->sleepers, __ATOMIC_SEQ_CST );
++    if (msync_wake_all())
+         __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
+-    else
+-        wake_one( shm );
++    else if (sleepers)
++    {
++        if (event_obj->msync_type == MSYNC_SEMAPHORE && wake_count > msync_direct_wakes())
++            wake_count = msync_direct_wakes();
++        if (wake_count >= (unsigned short)sleepers)
++            __ulock_wake( UL_COMPARE_AND_WAIT_SHARED | ULF_WAKE_ALL, shm, 0 );
++        else
++            while (wake_count-- && wake_one( shm )) /* nothing */;
++    }
+ 
+     if (!__atomic_load_n( &event_obj->multiple_waiters, __ATOMIC_SEQ_CST ))
+         return;
+@@ -903,7 +942,7 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+     static __thread void *objs_shm[MAXIMUM_WAIT_OBJECTS];
+     int *alert_obj_shm = NULL;
+     LARGE_INTEGER now;
+-    int single_wait = 0;
++    int single_wait = 0, woken = 0;
+     ULONGLONG end;
+     int i, ret;
+ 
+@@ -919,7 +958,6 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         if (count == 1) single_wait = 1;
+     }
+ 
+-    NtQuerySystemTime( &now );
+     if (timeout)
+     {
+         if (timeout->QuadPart == TIMEOUT_INFINITE)
+@@ -927,7 +965,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         else if (timeout->QuadPart > 0)
+             end = timeout->QuadPart;
+         else
++        {
++            NtQuerySystemTime( &now );
+             end = now.QuadPart - timeout->QuadPart;
++        }
+     }
+ 
+     for (i = 0; i < count; i++)
+@@ -960,7 +1001,16 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+                     while ((current = new))
+                     {
+                         if ((new = __sync_val_compare_and_swap( &semaphore->count, current, current - 1 )) == current)
++                        {
++                            if (woken && current > 1 && msync_direct_wakes() != ~0u)
++                            {
++                                int n = min( current - 1, 2 );
++                                __atomic_thread_fence( __ATOMIC_SEQ_CST );
++                                if (__atomic_load_n( &semaphore->sleepers, __ATOMIC_SEQ_CST ))
++                                    while (n-- && wake_one( semaphore )) /* nothing */;
++                            }
+                             return i;
++                        }
+                     }
+                     break;
+                 }
+@@ -1028,7 +1078,10 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+             if (alert_obj && single_wait)
+                 ret = msync_wait_single( alert_obj, alert_obj_shm, timeout ? &end : NULL, current_tid );
+             else if (single_wait)
++            {
+                 ret = msync_wait_single( objs[0], objs_shm[0], timeout ? &end : NULL, current_tid );
++                woken = 1;
++            }
+             else
+                 ret = msync_wait_multiple( objs, objs_shm, alert_obj, alert_obj_shm, count, timeout ? &end : NULL, current_tid );
+ 
+@@ -1193,6 +1246,9 @@ tryagain:
+                 }
+             }
+ 
++            /* with SQUARK_MSYNC_DIRECT_WAKES the thread that took a unit wakes the next ones */
++            if (msync_direct_wakes() != ~0u) pass_wakes( objs_shm, &woken );
++
+             if (abandoned) return STATUS_ABANDONED;
+ 
+             return STATUS_SUCCESS;
+diff --git a/server/msync.c b/server/msync.c
+index a784226..c513a92 100644
+--- a/server/msync.c
++++ b/server/msync.c
+@@ -377,7 +377,8 @@ struct msync_shm
+     int high;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;  /* Squark: ntdll's, per address; never reset here (ntdll unix/msync.c) */
+ };
+ 
+ static unsigned int last_allocated_idx = 1;
+@@ -759,7 +760,8 @@ struct msync_event
+     int unused;
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;  /* Squark: ntdll's, per address; never reset here (ntdll unix/msync.c) */
+ };
+ 
+ void msync_set_event( struct msync *msync )
+@@ -783,7 +785,8 @@ struct mutex
+     int count;  /* recursion count */
+     unsigned short msync_type;
+     unsigned short refcount;
+-    int multiple_waiters;
++    short multiple_waiters;
++    short sleepers;  /* Squark: ntdll's, per address; never reset here (ntdll unix/msync.c) */
+ };
+ 
+ void msync_abandon_mutexes( thread_id_t tid )
