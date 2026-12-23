@@ -1,0 +1,220 @@
+JIT: code another thread is rewriting is never left translated from its old bytes
+
+Four threads running a function in writable memory while a fifth rewrites its constants (squark's
+tools/jit-forward/jitstress.c) got old values in nearly every run, for good, with this series and with all of its
+switches off. Three holes:
+
+- A compile entered its pages in the code buffer's map and then write-protected those that held no code before. A second
+  thread in between found the page entered, took it for protected and skipped the check for writes during its decode; a
+  write could still land. Pages are entered and protected under one lock now, and a unit in writable memory is always
+  compared with memory after that, whoever protected the page. With HB_FEX_SMC_RETIRE=1 the stale unit was also stored
+  with the hash of the new bytes, so it kept being reinstated as valid.
+- A block that replaces another one at the same address (translated twice at once, or a unit with an entry point where
+  another one starts) dropped it from the map while links and caches still led to it. No later write could turn its entry
+  point into an exit (0040). The map keeps such blocks with the one that replaced them and makes all of them stale.
+- ExitFunctionLink looked its target up, let go of the locks and then patched the branch. A target invalidated in between
+  was linked after the links to it had been severed. It looks again under the lock it patches with.
+
+15 configurations of the test, 113 million runs: no old value. The 24 instruments of the A380X are not slower (squark
+records 25.93). The simulator runs JavaScript on one thread, so this was not seen there.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index b8087e0..9097296 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -266,6 +266,10 @@ public:
+     return Result;
+   }
+ 
++  // squark 0053: held while pages are entered in a code buffer's map and write-protected (inside CodeInvalidationMutex,
++  // shared)
++  std::mutex SqProtectMutex;
++
+   // squark 0052: cold pages of JIT engines' code pools. A JIT without an interpreter below it (JavaScriptCore's baseline
+   // code in Microsoft Flight Simulator's Coherent GT) runs a new function once with every inline cache unlinked: each
+   // calls out, has its code rewritten and returns. Every such write drops the translations on its page, and the return
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 69720b8..84ad92c 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1276,11 +1276,13 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     if (Hit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
++        std::unique_lock ProtectLock {SqProtectMutex}; // squark 0053, as below
+         for (auto& CodePage : Hit->GuestPages) {
+           if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+             SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+           }
+         }
++        ProtectLock.unlock();
+ 
+         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+ 
+@@ -1307,7 +1309,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   }
+ 
+   // See the SMC check below
+-  bool SMCRecompiled = false;
++  uint32_t SMCRecompiled = 0;
+ 
+ RecompileForSMC:
+ #ifdef ARCHITECTURE_arm64ec
+@@ -1442,6 +1444,9 @@ RecompileForSMC:
+     bool ProtectedNow = false;
+     // Highball HB_FEX_SMC_INLINE: GenerateIR made the same decision under the same shared lock, so the set is unchanged
+     const bool HbInlineUnit = SMCInlineEnabled() && HbTouchesInlinePage(BlockInfo->CodePages);
++    // squark 0053: a page is entered in the map and protected in one step. A thread that found it entered by another one,
++    // which had yet to protect it, went on without protection and without the check below.
++    std::unique_lock ProtectLock {SqProtectMutex};
+     for (auto CodePage : BlockInfo->CodePages) {
+       if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+         if (HbInlineUnit && HbIsInlinePage(CodePage)) {
+@@ -1456,6 +1461,7 @@ RecompileForSMC:
+         ProtectedNow = true;
+       }
+     }
++    ProtectLock.unlock();
+ 
+     // A page whose SMC protection was put in place just now was decoded unprotected: another thread's writes could
+     // land between the decode and the protection without faulting, and the old instructions would stay compiled with
+@@ -1474,9 +1480,13 @@ RecompileForSMC:
+     // permitting their instruction window to be hashed for reuse.
+     // An inline unit's checks were computed from memory after the decode: if the bytes moved in between, decode again
+     // so the checks and the translation describe the same bytes.
+-    if (!SMCRecompiled && ((ProtectedNow && (RecheckFailedDecode || !Thread->FrontendDecoder->DecodedCodeUnchanged())) ||
+-                           (HbInlineUnit && !Thread->FrontendDecoder->DecodedCodeUnchanged()))) {
+-      SMCRecompiled = true;
++    // squark 0053: whoever protected the page. This unit may have been decoded before another thread's compile protected it,
++    // with a write in between. And as long as the bytes moved: the next decode can take in pages that were not protected
++    // yet (each pass protects those it adds, so this ends).
++    if ((!SMCRecompiled && ProtectedNow && RecheckFailedDecode) ||
++        (SMCRecompiled < 16 && (ProtectedNow || HbInlineUnit || Thread->FrontendDecoder->IsEntryWritable()) &&
++         !Thread->FrontendDecoder->DecodedCodeUnchanged())) {
++      SMCRecompiled++;
+       // Highball (diagnosis v13): float = second passes (bytes moved during the compile)
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedFloatFallbackCount, 1);
+       Thread->CPUBackend->ClearRelocations();
+@@ -1805,10 +1815,14 @@ uintptr_t ContextImpl::ReinstateRetired(FEXCore::Core::InternalThreadState* Thre
+     if (!Executable || (OnInline && !(R.CodeHash & 1))) {
+       continue;
+     }
+-    for (auto Page : R.CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE) &&
+-          !(OnInline && HbIsInlinePage(Page))) {
+-        SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++    {
++      // squark 0053: as in CompileBlock, so that every page is protected when the bytes are hashed
++      std::scoped_lock ProtectLock {SqProtectMutex};
++      for (auto Page : R.CodePages) {
++        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entry, Page, FEXCore::Utils::FEX_PAGE_SIZE) &&
++            !(OnInline && HbIsInlinePage(Page))) {
++          SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++        }
+       }
+     }
+     if (((HashCodeRanges(R.Ranges) & ~1ULL) | (R.CodeHash & 1)) != R.CodeHash) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 6723fea..615ec0b 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -633,8 +633,6 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // See ExitFunction in BranchOps.cpp for an assembly level view of the handled cases.
+   uintptr_t JumpThunkStartAddress = reinterpret_cast<uintptr_t>(Record) - 0x10;
+   uintptr_t CallerAddress = JumpThunkStartAddress + Record->CallerOffset;
+-  auto BranchOffset = HostCode / 4 - CallerAddress / 4;
+-
+   uint32_t ExpectedKnownCallMarkerInst = 0;
+   ARMEmitter::Emitter ExpectedKnownCallMarkerEmit(reinterpret_cast<uint8_t*>(&ExpectedKnownCallMarkerInst), 4);
+   ExpectedKnownCallMarkerEmit.adr(TMP1, 0xC);
+@@ -649,6 +647,16 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+     Thread->ThreadStats->AccumulatedLinkLockWaitTime += FEXCore::SHMStats::GetCycleCounter() - LinkLockBegin;
+   }
+ 
++  // squark 0053: the locks were let go since HostCode was looked up. If it was invalidated meanwhile, a link to it would be
++  // made after the one moment links to it are severed: enter it once, unlinked, and its entry point leads on. Links go
++  // to the block the map holds now.
++  if (const auto Entry = Thread->LookupCache->Shared->FindBlock(GuestRip, lk)) {
++    HostCode = Entry->HostCode;
++  } else {
++    return HostCode;
++  }
++  const auto BranchOffset = HostCode / 4 - CallerAddress / 4;
++
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index dc5eb55..68f69dc 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -102,6 +102,10 @@ struct GuestToHostMap {
+     // Highball smc-retire: hash of the bytes in Ranges when the block was compiled (XXH3), 0 when the block may not be
+     // reinstated (unknown bytes, or compiled for single steps, breakpoints or an instruction limit)
+     uint64_t CodeHash {};
++    // squark 0053: host code and stale exit of blocks at this address that this one replaced in the map: two threads
++    // translated it at once, or a unit has an entry point where another one starts. They stay as good as this one, and
++    // linked, until the address is erased, which makes all of them stale. Forgotten here, no later write could.
++    fextl::vector<std::pair<uint64_t, uint64_t>> Replaced {};
+   };
+ 
+   // Highball smc-retire: a block a write fault invalidated, kept so CompileBlock can reinstate its host code when the
+@@ -158,6 +162,14 @@ struct GuestToHostMap {
+   const BlockEntry& AddBlockMapping(uint64_t Address, std::span<const uint64_t> CodePages, void* HostCode,
+                                     fextl::vector<std::pair<uint64_t, uint64_t>> Ranges, uint64_t CodeHash,
+                                     const LookupCacheWriteLockToken&, uint64_t StaleExit = 0) {
++    fextl::vector<std::pair<uint64_t, uint64_t>> Replaced;
++    if (auto It = BlockList.find(Address); It != BlockList.end()) {
++      auto& Old = It->second;
++      Replaced = std::move(Old.Replaced);
++      if (Old.StaleExit && Old.HostCode != reinterpret_cast<uintptr_t>(HostCode)) {
++        Replaced.emplace_back(Old.HostCode, Old.StaleExit);
++      }
++    }
+     if (StaleExit) {
+       // A reinstated block's entry was redirected when it was erased: live again, it runs its own code
+       SetStaleEntry(reinterpret_cast<uint64_t>(HostCode), StaleExit, false);
+@@ -166,14 +178,15 @@ struct GuestToHostMap {
+     // NOTE: Generally no previous entry should exist, however there is one exception:
+     //       If the backend updates the active thread's CodeBuffer, the new associated LookupCache
+     //       may already contain the block address. Since is comparatively rare, we'll just leak
+-    //       one of the two blocks in this case.
++    //       the host code of one of the two blocks in this case.
+     return BlockList
+       .insert_or_assign(Address, BlockEntry {(uintptr_t)HostCode, StaleExit,
+-                                             fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()), std::move(Ranges), CodeHash})
++                                             fextl::vector<uint64_t>(CodePages.begin(), CodePages.end()), std::move(Ranges), CodeHash,
++                                             std::move(Replaced)})
+       .first->second;
+   }
+ 
+-  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheReadLockToken&) {
++  const BlockEntry* FindBlock(uint64_t Address, const LookupCacheBaseLockToken&) {
+     auto HostCode = BlockList.find(Address);
+     if (HostCode == BlockList.end()) {
+       return nullptr;
+@@ -198,8 +211,13 @@ struct GuestToHostMap {
+ 
+     // squark: whatever host code still leads to this entry (a call-ret stack prediction, an L1 slot another thread
+     // reads, a link being severed while it runs) exits to the dispatcher from now on
+-    if (auto It = BlockList.find(Address); It != BlockList.end() && It->second.StaleExit) {
+-      SetStaleEntry(It->second.HostCode, It->second.StaleExit, true);
++    if (auto It = BlockList.find(Address); It != BlockList.end()) {
++      if (It->second.StaleExit) {
++        SetStaleEntry(It->second.HostCode, It->second.StaleExit, true);
++      }
++      for (const auto& [HostCode, StaleExit] : It->second.Replaced) {
++        SetStaleEntry(HostCode, StaleExit, true);
++      }
+     }
+ 
+     // Remove from BlockList
+@@ -358,7 +376,7 @@ struct GuestToHostMap {
+       if (bit == BlockList.end()) {
+         continue;
+       }
+-      if (bit->second.Ranges.empty()) {
++      if (bit->second.Ranges.empty() || !bit->second.Replaced.empty()) {
+         Touches = true;
+         continue;
+       }

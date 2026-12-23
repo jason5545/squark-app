@@ -1,0 +1,55 @@
+IR: appending a code block starts looking for the end at the block appended last
+
+CreateNewCodeBlockAtEnd walked the list of blocks from the current one to the last for every block it appended. A unit of
+MaxInstPerBlock instructions with a conditional branch every few of them, each to a target outside the unit (a JavaScript
+engine's slow cases sit behind the function), queues hundreds of blocks ahead of the current one, so the walk grew with
+the square of their number: 15 % of a 3.3 s stall in the A380X's cockpit, all of it translation. The search starts at
+the block appended last now; blocks are never unlinked. FEX's main has the same walk (12/23). squark's
+tools/jit-forward: 3.23 -> 1.96 s for the first run of a 354 KB function (squark records 25.93).
+
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.cpp b/FEXCore/Source/Interface/IR/IREmitter.cpp
+index f305ad3..bf6b691 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.cpp
++++ b/FEXCore/Source/Interface/IR/IREmitter.cpp
+@@ -94,6 +94,7 @@ void IREmitter::ResetWorkingList() {
+   InvalidNode = reinterpret_cast<Ref>(DualListData.ListAllocate(sizeof(OrderedNode)));
+   memset(InvalidNode, 0, sizeof(OrderedNode));
+   CurrentCodeBlock = nullptr;
++  LastCodeBlockHint = nullptr;
+ }
+ 
+ void IREmitter::ReplaceAllUsesWithRange(Ref Node, Ref NewNode, AllNodesIterator Begin, AllNodesIterator End) {
+@@ -166,8 +167,10 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
+   } else {
+     LOGMAN_THROW_A_FMT(CurrentCodeBlock != nullptr, "CurrentCodeBlock must not be null here");
+ 
+-    // Find last block
+-    auto LastBlock = CurrentCodeBlock;
++    // Find last block. squark 0051: from the block appended here last, not from the current one: a unit of a few thousand
++    // conditional branches walked over every block it had already queued for each new one. Blocks are never unlinked, so
++    // whatever was linked behind the hint since then is a step or two away.
++    auto LastBlock = LastCodeBlockHint ? LastCodeBlockHint : CurrentCodeBlock;
+ 
+     while (LastBlock->Header.Next.GetNode(DualListData.ListBegin()) != InvalidNode) {
+       LastBlock = LastBlock->Header.Next.GetNode(DualListData.ListBegin());
+@@ -175,6 +178,7 @@ IREmitter::IRPair<IROp_CodeBlock> IREmitter::CreateNewCodeBlockAfter(Ref insertA
+ 
+     // Append it after the last block
+     LinkCodeBlocks(LastBlock, CodeNode);
++    LastCodeBlockHint = CodeNode;
+   }
+ 
+   SetWriteCursor(OldCursor);
+diff --git a/FEXCore/Source/Interface/IR/IREmitter.h b/FEXCore/Source/Interface/IR/IREmitter.h
+index d92454a..be89a49 100644
+--- a/FEXCore/Source/Interface/IR/IREmitter.h
++++ b/FEXCore/Source/Interface/IR/IREmitter.h
+@@ -554,6 +554,8 @@ protected:
+ 
+   Ref InvalidNode {};
+   Ref CurrentCodeBlock {};
++  // squark 0051: where CreateNewCodeBlockAtEnd starts looking for the last block, the one it linked last
++  Ref LastCodeBlockHint {};
+   fextl::vector<Ref> CodeBlocks;
+   uint64_t Entry {};
+   bool SupportsTSOImm9 {};

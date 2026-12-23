@@ -1,0 +1,245 @@
+Decoder, ARM64EC: short units on JIT pool pages that were written lately
+
+A JavaScript engine without an interpreter below its baseline JIT (Coherent GT in Microsoft Flight Simulator) runs a
+large new function once with every inline cache unlinked: each one calls out, has its code rewritten and returns. The
+write drops the translations on its page, and the return address was translated on for MaxInstPerBlock (5,000)
+instructions, of which the next inline cache left a few dozen. A 340 KB function took 1,078 units of 2.5 ms on the
+thread that runs the instruments, and the simulator's main thread waited for it: 3.3 s, then 1.4 s for the function's
+second pass, on every cockpit entry and now and then after it. 0047 could not help, there is no live entry ahead.
+
+A page of a JIT pool (0041's test) is cold when code on it is first translated and again when it is written. Units that
+start on a cold page stop after 128 instructions. A page not written for 1 s is settled: at the next compile, at most 8
+pages every 25 ms, its short units are dropped once and translated again at full length. A settled page that is written
+again waits twice as long the next time, up to 16 times. SQUARK_FEX_JITPOOL_COLD=0 turns it off;
+SQUARK_FEX_JITPOOL_COLD_INST and SQUARK_FEX_JITPOOL_QUIET_MS set the length and the wait.
+
+tools/jit-forward (354 KB, 1,300 inline caches): first run 1.96 s -> 75 ms, second 21.6 -> 18.6 ms, settled speed the
+same or better (squark records 25.93).
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index c323403..b8087e0 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -262,8 +262,162 @@ public:
+     }
+     E.Page = Page;
+     E.Stamp = Now;
++    SqPoolWrite(Page, Now);
+     return Result;
+   }
++
++  // squark 0052: cold pages of JIT engines' code pools. A JIT without an interpreter below it (JavaScriptCore's baseline
++  // code in Microsoft Flight Simulator's Coherent GT) runs a new function once with every inline cache unlinked: each
++  // calls out, has its code rewritten and returns. Every such write drops the translations on its page, and the return
++  // address after it was translated on for MaxInstPerBlock instructions, of which the next inline cache left a few dozen:
++  // a 340 KB function took 1,078 units of 2.5 ms. A page of a pool is cold when code on it is first translated and again
++  // when it is written; units that start on it stop after SQUARK_FEX_JITPOOL_COLD_INST instructions (default 128). A page
++  // not written for SQUARK_FEX_JITPOOL_QUIET_MS (default 1000) is settled: its short units are dropped once and
++  // translated again at full length (SqTakeQuietPoolPages). Written again after that, it waits twice as long the next
++  // time, up to 16 times. SQUARK_FEX_JITPOOL_COLD=0 turns all of it off.
++  struct SqPoolPage {
++    uint64_t Page;
++    uint64_t Stamp; // the last write fault, or when code on it was first translated
++    uint8_t Settles;
++    bool Cold;
++    bool Capped;  // holds short units
++    bool Queued;  // the slot's index is in SqPoolQueue (kept when the slot changes pages)
++    bool NotPool; // in writable code outside any pool: not asked again
++  };
++  static constexpr size_t SQ_POOL_PAGES = 32768; // direct mapped: 128 MB of code
++  std::mutex SqPoolMutex;
++  fextl::vector<SqPoolPage> SqPool;
++  fextl::vector<uint32_t> SqPoolQueue;
++  size_t SqPoolCursor {};
++  std::atomic<uint64_t> SqPoolNextSettle {};
++
++  static uint64_t SqPoolSetting(const char* Name, uint64_t Default) {
++    const char* Setting = std::getenv(Name);
++    return Setting && Setting[0] ? strtoull(Setting, nullptr, 10) : Default;
++  }
++  // The instruction limit of units on cold pages, 0 when off
++  static uint64_t SqPoolColdInst() {
++    static const uint64_t Inst = SqPoolSetting("SQUARK_FEX_JITPOOL_COLD", 1) ? SqPoolSetting("SQUARK_FEX_JITPOOL_COLD_INST", 128) : 0;
++    return Inst;
++  }
++
++  // Under SqPoolMutex, E being the slot of its page. SqPoolQueue has room for every slot: nothing is allocated here (this
++  // runs in the write fault path).
++  void SqPoolSetCold(SqPoolPage& E, uint64_t Now) {
++    E.Cold = true;
++    E.Stamp = Now;
++    if (!E.Queued) {
++      E.Queued = true;
++      SqPoolQueue.push_back(static_cast<uint32_t>(&E - SqPool.data()));
++    }
++  }
++
++  void SqPoolWrite(uint64_t Page, uint64_t Now) {
++    std::scoped_lock lk {SqPoolMutex};
++    if (SqPool.empty()) {
++      return;
++    }
++    if (auto& E = SqPool[(Page >> 12) % SQ_POOL_PAGES]; E.Page == Page && !E.NotPool) {
++      SqPoolSetCold(E, Now);
++    }
++  }
++
++  // Whether the unit about to be compiled at PC (in writable, executable memory) starts on a cold page of a JIT pool
++  bool SqPoolEntryIsCold(uint64_t PC) {
++    const uint64_t Page = PC & FEXCore::Utils::FEX_PAGE_MASK;
++    const size_t Slot = (Page >> 12) % SQ_POOL_PAGES;
++    {
++      std::scoped_lock lk {SqPoolMutex};
++      if (SqPool.empty()) {
++        SqPoolQueue.reserve(SQ_POOL_PAGES);
++        SqPool.resize(SQ_POOL_PAGES);
++      }
++      if (const auto& E = SqPool[Slot]; E.Page == Page) {
++        if (E.NotPool || !E.Cold) {
++          return false;
++        }
++        if (E.Capped) {
++          return true;
++        }
++      }
++    }
++    const bool Pool = SqJitPoolTestFn && SqJitPoolTestFn(PC); // may ask the OS: not under the lock
++    const uint64_t Now = FEXCore::SHMStats::GetCycleCounter();
++    std::scoped_lock lk {SqPoolMutex};
++    auto& E = SqPool[Slot];
++    if (E.Page != Page) {
++      if (!Pool && E.Cold) {
++        return false; // the slot stays with the pool page it holds
++      }
++      E = {.Page = Page, .Stamp = Now, .Queued = E.Queued};
++      E.NotPool = !Pool;
++      if (Pool) {
++        SqPoolSetCold(E, Now);
++      }
++    }
++    if (E.NotPool || !E.Cold) {
++      return false;
++    }
++    E.Capped = true;
++    return true;
++  }
++
++  size_t SqTakeQuietPoolPages(uint64_t* Pages, size_t Max) override {
++    const uint64_t Now = FEXCore::SHMStats::GetCycleCounter();
++    if (Now < SqPoolNextSettle.load(std::memory_order_relaxed)) {
++      return 0;
++    }
++    std::unique_lock lk {SqPoolMutex, std::try_to_lock};
++    if (!lk.owns_lock()) {
++      return 0;
++    }
++    const uint64_t Frequency = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++    SqPoolNextSettle.store(Now + Frequency / 40, std::memory_order_relaxed);
++    static const uint64_t Quiet = Frequency * SqPoolSetting("SQUARK_FEX_JITPOOL_QUIET_MS", 1000) / 1000;
++    const auto Settle = [&](SqPoolPage& E) {
++      if (E.Cold && Now - E.Stamp < Quiet << std::min<uint8_t>(E.Settles, 4)) {
++        return false;
++      }
++      if (E.Cold) {
++        E.Cold = false;
++        E.Settles += E.Settles < 255;
++        if (E.Capped) {
++          E.Capped = false;
++          return true;
++        }
++      }
++      return false;
++    };
++    size_t Count = 0;
++    for (size_t Steps = std::min<size_t>(SqPoolQueue.size(), 1024); Steps && Count < Max && !SqPoolQueue.empty(); Steps--) {
++      if (SqPoolCursor >= SqPoolQueue.size()) {
++        SqPoolCursor = 0;
++      }
++      auto& E = SqPool[SqPoolQueue[SqPoolCursor]];
++      const bool Taken = Settle(E);
++      if (E.Cold) {
++        SqPoolCursor++;
++        continue;
++      }
++      E.Queued = false;
++      SqPoolQueue[SqPoolCursor] = SqPoolQueue.back();
++      SqPoolQueue.pop_back();
++      if (Taken) {
++        // with the pages behind it, so that the new units run on across them (those stay queued until they are looked at)
++        const uint64_t First = E.Page;
++        Pages[Count++] = First;
++        while (Count < Max) {
++          const uint64_t Next = Pages[Count - 1] + FEXCore::Utils::FEX_PAGE_SIZE;
++          auto& N = SqPool[(Next >> 12) % SQ_POOL_PAGES];
++          if (N.Page != Next || !Settle(N)) {
++            break;
++          }
++          Pages[Count++] = Next;
++        }
++      }
++    }
++    return Count;
++  }
+   // Highball HB_FEX_SMC_INLINE (2026-10-30): pages the guest keeps rewriting stop being write-protected. Each fault there
+   // cost a signal, two protection changes and an invalidation of the whole page under the exclusive compilation lock,
+   // and a copy protection that rewrites its own code around every trap paid that thousands of times a second. Every
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 1b0dd1f..78c8b7a 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1849,6 +1849,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   Paused = false;
+   BlockResume = -1;
+   DecodedSize = 0;
++  const bool Unlimited = MaxInst == 0;
+   if (MaxInst == 0) {
+     MaxInst = CTX->Config.MaxInstPerBlock;
+   }
+@@ -1893,6 +1894,11 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   if (EntryWritable && RwxMaxInst && MaxInst > RwxMaxInst) {
+     MaxInst = RwxMaxInst;
+   }
++  // squark 0052: a short unit where a JIT engine is rewriting its code (ContextImpl::SqPoolPage)
++  if (const uint64_t ColdInst = FEXCore::Context::ContextImpl::SqPoolColdInst();
++      ColdInst && Unlimited && EntryWritable && MaxInst > ColdInst && FEXCore::Context::SqJitPoolTestFn && CTX->SqPoolEntryIsCold(PC)) {
++    MaxInst = ColdInst;
++  }
+   this->MaxInst = MaxInst;
+   MaxCondBranchForward = 0;
+   MaxCondBranchBackwards = ~0ULL;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index dab1883..2d1791f 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -197,6 +197,10 @@ public:
+   // Highball (2026-10-19): a write fault invalidated the code on Page just now (HB_FEX_SMC_HOT_MAXINST)
+   // Returns 1 when the page became an inline page (HB_FEX_SMC_INLINE), 2 when it qualified but the set was full, else 0
+   FEX_DEFAULT_VISIBILITY virtual int HbMarkSMCPage(uint64_t Page) = 0;
++  // squark 0052: pages of JIT code pools holding short units whose code has not been written for a while (at most Max of
++  // them, a few times a second). The caller invalidates them, so they are translated again without the limit. No lock of
++  // the emulator's may be held.
++  FEX_DEFAULT_VISIBILITY virtual size_t SqTakeQuietPoolPages(uint64_t* Pages, size_t Max) = 0;
+   // Highball HB_FEX_SMC_INLINE (2026-10-30): whether the page holding Address is no longer write-protected because every
+   // translation touching it checks its own bytes (the caller holds GetCodeInvalidationMutex, shared at least)
+   FEX_DEFAULT_VISIBILITY virtual bool HbIsInlinePage(uint64_t Address) const = 0;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 99a2769..9ba3818 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1254,6 +1254,16 @@ public:
+ 
+   void PreCompile() override {
+     ProcessPendingCrossProcessEmulatorWork();
++    // squark 0052: the short units of JIT pool pages that have not been written for a while make room for full ones
++    uint64_t Pages[8];
++    if (const size_t Count = CTX->SqTakeQuietPoolPages(Pages, std::size(Pages))) {
++      ScopedCallbackDisable Guard;
++      std::scoped_lock Lock(ThreadCreationMutex);
++      for (size_t i = 0, Run; i < Count; i += Run) {
++        for (Run = 1; i + Run < Count && Pages[i + Run] == Pages[i] + Run * FEXCore::Utils::FEX_PAGE_SIZE; Run++) {}
++        InvalidationTracker->InvalidateAlignedInterval(Pages[i], Run * FEXCore::Utils::FEX_PAGE_SIZE, false);
++      }
++    }
+   }
+ };
+ } // namespace Exception

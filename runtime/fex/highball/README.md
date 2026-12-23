@@ -179,6 +179,26 @@ and load in 14.7 s instead of 20.8 (squark records 25.89). Every new writer of a
   `HandleRWXAccessViolation` waited exclusive for the `CodeInvalidationMutex` the compile held shared: a deadlock of the
   thread with itself that stops every other thread too. The A380X's instruments hung in about 1 load of 80, squark's
   `tools/decode-end/decodeend.exe` every time; none after (squark records 25.90).
+- `0051`: `CreateNewCodeBlockAtEnd` finds the last IR block from the one it appended last instead of walking the list from
+  the current block each time, which grew with the square of a unit's branches (15 % of a cockpit stall). FEX's main has
+  the same walk (12/23). squark's `tools/jit-forward`, a 354 KB function run for the first time: 3.23 -> 1.96 s.
+- `0052`: units that start on a JIT pool page (0041's test) that is new or was written lately stop after 128 instructions;
+  pages not written for 1 s have their short units dropped once, at a compile, and are translated again at full length
+  (at most 8 pages every 25 ms, waiting longer each time a page is written again). A baseline JIT without an interpreter
+  below it, Coherent GT's JavaScriptCore, runs a new function with every inline cache unlinked: each rewrites its code
+  and returns, and the return address was translated on for 5,000 instructions of which the next one left a few dozen.
+  In the A380X's cockpit that stopped the simulator for 3.3 and 1.4 s at a time. `tools/jit-forward` with 0051: 1.96 s ->
+  75 ms. `SQUARK_FEX_JITPOOL_COLD=0` turns it off, `SQUARK_FEX_JITPOOL_COLD_INST` (128) and
+  `SQUARK_FEX_JITPOOL_QUIET_MS` (1000) set the length and the wait. The table is in `ContextImpl` (`SqPoolPage`), the
+  settling in `Module.cpp`'s `PreCompile`, where no lock of the emulator's is held.
+- `0053`: code that one thread rewrites while others translate it is never left translated from its old bytes. Pages are
+  entered in the map and write-protected under one lock, a unit in writable memory is compared with memory after that
+  whoever protected its pages, a block that replaces another one at its address keeps it in the map (`Replaced`) so that
+  an erase marks both stale, and `ExitFunctionLink` looks its target up again under the lock it links with. squark's
+  `tools/jit-forward/jitstress.exe` (four readers, one writer) got old values in 99 % of the runs before, also with every
+  switch of this series off, and none in 113 million after. Erasing the replaced block instead cost the A380X's
+  instruments 20 % of their load time: large units keep having entry points where small ones start (squark records
+  25.93).
 
 Measured on Apple M5 Max: the call/return path of call-dense code is bound by its stores and the memory-ordering
 flushes around them, not by instruction count, so 0035-0038 cut instructions without cutting cycles there.
