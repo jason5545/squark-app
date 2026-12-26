@@ -1,0 +1,64 @@
+ntdll: audit an x64 read of address 6 before calling exception handlers
+
+An unhandled exception can reach 0076 after a JIT pool page has settled and its
+translations have gone away. A debugger thread can also enter 0076 at the same
+time and take the list lock first. For the specific access violation under
+investigation, record the time and call FEX 0054 before either can happen.
+Keep the second-chance report. Only the first eight mismatches are printed.
+The probe does not handle the exception or change the guest context.
+
+--- a/dlls/ntdll/exception.c
++++ b/dlls/ntdll/exception.c
+@@ -293,6 +293,17 @@
+         TRACE( " info[%ld]=%p\n", i, (void *)rec->ExceptionInformation[i] );
+     TRACE_CONTEXT( context );
+ 
++#ifdef __arm64ec__
++    /* squark 0077: check reads of address 6 before application handlers or the debugger run. */
++    if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && rec->NumberParameters >= 2 &&
++        rec->ExceptionInformation[0] == EXCEPTION_READ_FAULT && rec->ExceptionInformation[1] == 6 &&
++        (context->ContextFlags & CONTEXT_AMD64) == CONTEXT_AMD64)
++    {
++        extern void sq_probe_read6( const CONTEXT *context );
++        sq_probe_read6( context );
++    }
++#endif
++
+     if (call_vectored_handlers( rec, context ) == EXCEPTION_CONTINUE_EXECUTION)
+         NtContinue( context, FALSE );
+ 
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1066,6 +1066,32 @@
+     }
+ }
+ 
++/* squark 0077: timestamp the fault before the 0054 audit. Keep 0076 for comparison. */
++void sq_probe_read6( const CONTEXT *context )
++{
++    static LONG busy;
++    struct sq_diag_audit_summary sum = {0};
++    struct sq_diag_mismatch mismatches[8];
++    LARGE_INTEGER qpc = {0}, freq = {0};
++    ULONG count, i;
++    if (InterlockedCompareExchange( &busy, 1, 0 )) return;
++    NtQueryPerformanceCounter( &qpc, &freq );
++    ERR( " squark-first: read=6 rip=%016I64x rdi=%016I64x qpc=%I64u freq=%I64u\n",
++         context->Rip, context->Rdi, qpc.QuadPart, freq.QuadPart );
++    if (pSqDiagAuditBlocks)
++    {
++        count = pSqDiagAuditBlocks( &sum, mismatches, 8 );
++        ERR( " squark-first: status=%s blocks=%I64u hashed=%I64u mismatches=%I64u unreadable=%I64u nohash=%I64u locked=%I64u now=%I64u hz=%I64u\n",
++             sum.Locked ? "locked" : !sum.Hashed ? "empty" : (sum.Unreadable || sum.NoHash) ? "partial" : "checked",
++             sum.Blocks, sum.Hashed, sum.Mismatches, sum.Unreadable, sum.NoHash, sum.Locked, sum.NowTick, sum.TickHz );
++        for (i = 0; i < count && i < 8; i++)
++            ERR( " squark-first: mismatch addr=%016I64x inline=%u\n",
++                 mismatches[i].Address, (unsigned)(mismatches[i].CodeHash & 1) );
++    }
++    else ERR( " squark-first: unavailable\n" );
++    InterlockedExchange( &busy, 0 );
++}
++
+ static void sq_diag_crash_scan( const CONTEXT *context )
+ {
+     struct sq_mod_range mods[256];

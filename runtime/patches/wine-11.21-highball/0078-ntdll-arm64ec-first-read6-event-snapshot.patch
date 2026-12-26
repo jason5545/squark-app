@@ -1,0 +1,70 @@
+ntdll: snapshot FEX's JIT event ring at the first read of address 6
+
+0077 calls the 0054 audit at the first x64 access violation reading address 6,
+before application handlers run. The audit can wait for a lock and other threads
+keep writing JIT pool pages meanwhile. 0076 only prints the last 16 events of
+each page it finds on the stack at second chance, after the exception handler
+and the report, too late and only pages found then.
+
+Copy the whole ring (SqDiagEventsForPage(0, ..., 4096) returns all pages, newest
+first) before the audit, then print the events of its last 20 ms with their
+microseconds from the audit clock (the ring's Tick and the audit's NowTick/TickHz
+are the same cycle counter), up to 256 lines. The event's Page is the JIT pool
+page the event was recorded for; for retire the Address field holds the range
+size (0054), and the Page column tells which page was retired. No FEX change.
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1065,6 +1065,10 @@
+     default: return "other";
+     }
+ }
++
++/* squark 0078: copy the event ring at the first read of address 6, before the audit can wait on a lock while
++ * other threads keep writing, and print the events of the last 20 ms with their time from the audit clock. */
++static struct sq_diag_event sq_first_events[4096];
+ 
+ /* squark 0077: timestamp the fault before the 0054 audit. Keep 0076 for comparison. */
+ void sq_probe_read6( const CONTEXT *context )
+@@ -1073,8 +1077,10 @@
+     struct sq_diag_audit_summary sum = {0};
+     struct sq_diag_mismatch mismatches[8];
+     LARGE_INTEGER qpc = {0}, freq = {0};
+-    ULONG count, i;
++    ULONG count, i, nsnap = 0, nrecent = 0, nprinted = 0;
+     if (InterlockedCompareExchange( &busy, 1, 0 )) return;
++    if (pSqDiagEventsForPage)
++        nsnap = pSqDiagEventsForPage( 0, sq_first_events, sizeof(sq_first_events) / sizeof(sq_first_events[0]) );
+     NtQueryPerformanceCounter( &qpc, &freq );
+     ERR( " squark-first: read=6 rip=%016I64x rdi=%016I64x qpc=%I64u freq=%I64u\n",
+          context->Rip, context->Rdi, qpc.QuadPart, freq.QuadPart );
+@@ -1087,8 +1093,27 @@
+         for (i = 0; i < count && i < 8; i++)
+             ERR( " squark-first: mismatch addr=%016I64x inline=%u\n",
+                  mismatches[i].Address, (unsigned)(mismatches[i].CodeHash & 1) );
++        if (sum.TickHz)
++        {
++            const ULONG64 Window = sum.TickHz / 50; /* 20 ms */
++            for (i = 0; i < nsnap; i++)
++            {
++                if (sq_first_events[i].Tick < sum.NowTick - Window) continue;
++                nrecent++;
++                if (nprinted < 256)
++                {
++                    ERR( " squark-first: event us=%I64d type=%s page=%016I64x addr=%016I64x tick=%I64u\n",
++                         (INT64)(sq_first_events[i].Tick - sum.NowTick) * 1000000 / (INT64)sum.TickHz,
++                         sq_event_name(sq_first_events[i].Type), sq_first_events[i].Page, sq_first_events[i].Address,
++                         (ULONG64)sq_first_events[i].Tick );
++                    nprinted++;
++                }
++            }
++            ERR( " squark-first: events captured=%lu recent=%lu printed=%lu window_us=20000\n", nsnap, nrecent, nprinted );
++        }
++        else ERR( " squark-first: events captured=%lu noclk\n", nsnap );
+     }
+-    else ERR( " squark-first: unavailable\n" );
++    else ERR( " squark-first: unavailable events=%lu\n", nsnap );
+     InterlockedExchange( &busy, 0 );
+ }
+ 
