@@ -245,3 +245,9 @@ commit on 11.21):
   `SqDiagEventsForPage`/`SqDiagAuditBlocks` from `xtajit64.dll`. Verified with a synthetic unhandled x64 exception in an
   isolated runtime: normal run prints write/retire/cold-compile events and `mismatches=0`; with
   `SQUARK_FEX_TEST_SKIP_INVALIDATE=1` it prints the stale block's mismatch (`mismatches=1`).
+- `0077-ntdll-arm64ec-audit-first-read6.patch` uses FEX 0054 to check registered translations on an x64 read
+  fault at address 6 before application exception handlers run. Search for `squark-first:` in the Wine log.
+  A debugger thread can race 0076 for the code buffer list lock, and a JIT pool page may have settled by then.
+  Only the first eight mismatches are listed. Check the status, number hashed and lock result before interpreting
+  a zero. This diagnostic can pause the faulting thread while checking the map. It does not handle the exception.
+  Rebuild the FEX FPCR table against the new ntdll and update xtajit64 alongside it.
