@@ -236,3 +236,12 @@ commit on 11.21):
   releases): 15.4 -> 7.5 us a release, process CPU -9 %. `SQUARK_MSYNC_DIRECT_WAKES=1` (off by default) lets the
   release wake one thread and the woken ones the rest: 3.1 us, the last unit taken 6 us later (median).
   `SQUARK_MSYNC_WAKE_ALL=1` still wakes everyone.
+- `0076-ntdll-arm64ec-unhandled-exception-stack-scan-and-FEX-audit.patch`: goes with FEX patch 0054. In the
+  second-chance `NtRaiseException` for an x64 context, scan the first 4 KB of the crashed thread's stack and classify
+  each 8-byte slot (zero, JSC-tag, module name+offset, own stack, small, JIT-pool page, private executable/image,
+  private, mapped/not-committed/unreadable), without reading any pointed-to memory. For each JIT-pool page seen, print
+  the last 16 FEX events of that page and the `block-audit` summary plus up to 8 mismatches (blocks/hashed/matches/
+  mismatches/unreadable/nohash/locked, and address/host/hash/computed), using the exported
+  `SqDiagEventsForPage`/`SqDiagAuditBlocks` from `xtajit64.dll`. Verified with a synthetic unhandled x64 exception in an
+  isolated runtime: normal run prints write/retire/cold-compile events and `mismatches=0`; with
+  `SQUARK_FEX_TEST_SKIP_INVALIDATE=1` it prints the stale block's mismatch (`mismatches=1`).

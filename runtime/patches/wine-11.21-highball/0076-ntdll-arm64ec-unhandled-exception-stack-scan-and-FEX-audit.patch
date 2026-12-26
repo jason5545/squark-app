@@ -1,0 +1,230 @@
+ntdll: arm64ec unhandled-exception stack scan and FEX JIT audit
+
+In the second-chance NtRaiseException for an x64 context, after printing the register state, scan the first
+4 KB of the crashed thread's stack and classify each 8-byte slot: zero, JSC-tag (top 16 bits 0xffff), loaded
+module with offset, own stack, small (<0x10000), JIT-pool page, other private executable/image, private,
+not-committed, invalid or unreadable. The stack slot values classify against module ranges from the PEB
+loader list and NtQueryVirtualMemory, never the pointed-to memory.
+
+For each JIT-pool page seen on the stack, call xtajit64.dll's SqDiagEventsForPage (last 16 in-ring events of
+that page) and then SqDiagAuditBlocks (block-hash audit summary and up to 8 mismatch lines). Both pointers
+come from the same RtlFindExportedRoutineByName/arm64ec_redirect_ptr lookup as the emulator exports, and
+the scanner is skipped in first-chance exceptions. Lines are prefixed "squark-diag:" under the seh channel;
+on a normal process the output stays to the existing register dump plus the scan/audit lines at the final
+unhandled exception.
+
+Together with FEX patch 0054 this makes a crash log show whether a value from the stack points into a JIT
+pool, what happened to that page (write/retire/reinstate/compile), and whether any registered block's
+instructions no longer match its CodeHash (a stale translation). Verified in an isolated runtime/prefix with
+a synthetic unhandled x64 exception: normal event ring shows cold-compile/write/retire/cold-compile and
+block-audit mismatches=0; with SQUARK_FEX_TEST_SKIP_INVALIDATE=1 write/cold-compile and mismatches=1 with
+the mismatch address/hashes, while the stale block returns the old value.
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index fb4536d..8efab2c 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -64,6 +64,12 @@ static BOOL     (WINAPI *pGetX64Mxcsr)(UINT*);
+ static BOOL     (WINAPI *pSetX64Mxcsr)(UINT);
+ static ULONG    (WINAPI *pGuestProtection)(void*,ULONG);
+ static BOOL     (WINAPI *pGuestProtectionRange)(void*,ULONG*,SIZE_T*);
++/* squark 0054: crash diagnostics from xtajit64.dll */
++struct sq_diag_event { ULONG64 Tick, Page, Address; ULONG Type, Pad; };
++struct sq_diag_audit_summary { ULONG64 Blocks, Hashed, Matches, Mismatches, Unreadable, NoHash, Locked, NowTick, TickHz; };
++struct sq_diag_mismatch { ULONG64 Address, HostCode, CodeHash, Computed; };
++static ULONG    (WINAPI *pSqDiagEventsForPage)(ULONGLONG,void*,ULONG);
++static ULONG    (WINAPI *pSqDiagAuditBlocks)(void*,void*,ULONG);
+ 
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+@@ -262,6 +268,8 @@ NTSTATUS arm64ec_process_init( HMODULE module )
+     GET_PTR( SetX64Mxcsr );
+     GET_PTR( GuestProtection );
+     GET_PTR( GuestProtectionRange );
++    GET_PTR( SqDiagEventsForPage );
++    GET_PTR( SqDiagAuditBlocks );
+ #undef GET_PTR
+ 
+     RtlGetCurrentPeb()->ChpeV2ProcessInfo = info;
+@@ -980,6 +988,173 @@ NTSTATUS SYSCALL_API NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class, v
+     return status;
+ }
+ 
++
++/* squark 0054: crash diagnostics. Scan the first 4 KB of the crashed thread's stack and print only a category for
++ * each slot (module name+offset, JIT-pool page, heap/private, stack, JSC tag, small/zero, unreadable/free), never
++ * the pointed-to contents. For each JIT pool page seen on the stack, ask FEX for the last events of that page; then
++ * ask FEX to recompute every registered block's CodeHash against its guest instruction ranges. */
++struct sq_mod_range { ULONG64 Base, End; char Name[48]; };
++
++static void sq_module_name( const UNICODE_STRING *name, char *out, size_t size )
++{
++    unsigned i, start = 0, len;
++    if (!out || !size) return;
++    out[0] = 0;
++    if (!name || !name->Buffer || !name->Length) return;
++    len = name->Length / sizeof(WCHAR);
++    for (i = 0; i < len; i++) if (name->Buffer[i] == '\\' || name->Buffer[i] == '/') start = i + 1;
++    len = 0;
++    for (i = start; i < name->Length / sizeof(WCHAR) && len + 1 < size; i++)
++    {
++        WCHAR c = name->Buffer[i];
++        out[len++] = (c >= 32 && c < 127) ? (char)c : '?';
++    }
++    out[len] = 0;
++}
++
++static unsigned sq_collect_modules( struct sq_mod_range *mods, unsigned max )
++{
++    PEB *peb = NtCurrentTeb()->Peb;
++    const LIST_ENTRY *head;
++    const LIST_ENTRY *entry;
++    unsigned count = 0;
++    if (!peb || !peb->LdrData) return 0;
++    head = &peb->LdrData->InMemoryOrderModuleList;
++    for (entry = head->Flink; entry && entry != head && count < max; entry = entry->Flink)
++    {
++        const LDR_DATA_TABLE_ENTRY *mod = CONTAINING_RECORD( entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks );
++        if (!mod->DllBase || !mod->SizeOfImage) continue;
++        mods[count].Base = (ULONG64)(ULONG_PTR)mod->DllBase;
++        mods[count].End = mods[count].Base + mod->SizeOfImage;
++        sq_module_name( &mod->BaseDllName, mods[count].Name, sizeof(mods[count].Name) );
++        count++;
++    }
++    return count;
++}
++
++static BOOL sq_memory_readable( ULONG64 address, SIZE_T size )
++{
++    ULONG64 page = address & ~(ULONG64)0xfff, end = address + size;
++    if (end < address) return FALSE;
++    while (page < end)
++    {
++        MEMORY_BASIC_INFORMATION info;
++        ULONG64 region_end;
++        if (syscall_NtQueryVirtualMemory( NtCurrentProcess(), (void *)(ULONG_PTR)page, MemoryBasicInformation,
++                                          &info, sizeof(info), NULL )) return FALSE;
++        if (info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) ||
++            !(info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                              PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return FALSE;
++        region_end = (ULONG64)(ULONG_PTR)info.BaseAddress + info.RegionSize;
++        page = region_end > page ? region_end : page + 0x1000;
++    }
++    return TRUE;
++}
++
++static const char *sq_event_name( ULONG type )
++{
++    switch (type)
++    {
++    case 1: return "write";
++    case 2: return "skip-same";
++    case 3: return "retire";
++    case 4: return "reinstate";
++    case 5: return "settle";
++    case 6: return "cold-compile";
++    case 7: return "recompile";
++    default: return "other";
++    }
++}
++
++static void sq_diag_crash_scan( const CONTEXT *context )
++{
++    struct sq_mod_range mods[256];
++    ULONG64 jit_pages[32];
++    unsigned nmods = sq_collect_modules( mods, 256 ), njit = 0, i, j;
++    const NT_TIB *tib = &NtCurrentTeb()->Tib;
++    ULONG64 rsp = context->Rsp, start = (rsp + 7) & ~(ULONG64)7, limit = start + 4096;
++    if ((ULONG64)(ULONG_PTR)tib->StackBase > start && limit > (ULONG64)(ULONG_PTR)tib->StackBase)
++        limit = (ULONG64)(ULONG_PTR)tib->StackBase;
++    ERR( " squark-diag: scan rsp=%016I64x limit=%016I64x modules=%u\n", start, limit, nmods );
++    for (; start + 8 <= limit; start += 8)
++    {
++        ULONG64 value;
++        ULONG64 off = start - context->Rsp;
++        if (!sq_memory_readable( start, 8 )) { ERR( "  +%03I64x unreadable-slot\n", off ); continue; }
++        value = *(const volatile ULONG64 *)(ULONG_PTR)start;
++        if (!value) { ERR( "  +%03I64x zero\n", off ); continue; }
++        if ((value >> 48) == 0xffff) { ERR( "  +%03I64x jsc-tag %016I64x\n", off, value ); continue; }
++        for (i = 0; i < nmods; i++)
++            if (value >= mods[i].Base && value < mods[i].End) break;
++        if (i < nmods)
++        {
++            ERR( "  +%03I64x %016I64x module %s+%I64x\n", off, value, mods[i].Name, value - mods[i].Base );
++            continue;
++        }
++        if (value >= (ULONG64)(ULONG_PTR)tib->StackLimit && value < (ULONG64)(ULONG_PTR)tib->StackBase)
++        {
++            ERR( "  +%03I64x %016I64x stack\n", off, value );
++            continue;
++        }
++        if (value < 0x10000) { ERR( "  +%03I64x %016I64x small\n", off, value ); continue; }
++        {
++            MEMORY_BASIC_INFORMATION info;
++            if (syscall_NtQueryVirtualMemory( NtCurrentProcess(), (void *)(ULONG_PTR)value, MemoryBasicInformation,
++                                              &info, sizeof(info), NULL ))
++            {
++                ERR( "  +%03I64x %016I64x invalid\n", off, value );
++            }
++            else if (info.State != MEM_COMMIT)
++            {
++                ERR( "  +%03I64x %016I64x not-committed\n", off, value );
++            }
++            else if (info.Type == MEM_PRIVATE &&
++                     (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
++            {
++                ULONG64 page = value & ~(ULONG64)0xfff;
++                for (j = 0; j < njit; j++) if (jit_pages[j] == page) break;
++                if (j == njit && njit < sizeof(jit_pages) / sizeof(jit_pages[0])) jit_pages[njit++] = page;
++                ERR( "  +%03I64x %016I64x jit-page %016I64x\n", off, value, page );
++            }
++            else if (info.Type == MEM_PRIVATE)
++            {
++                ERR( "  +%03I64x %016I64x private\n", off, value );
++            }
++            else if (info.Type == MEM_IMAGE)
++            {
++                ERR( "  +%03I64x %016I64x image\n", off, value );
++            }
++            else ERR( "  +%03I64x %016I64x mapped\n", off, value );
++        }
++    }
++    for (i = 0; i < njit; i++)
++    {
++        struct sq_diag_event events[16];
++        ULONG count = 0;
++        ERR( " squark-diag: jit-page %016I64x events:\n", jit_pages[i] );
++        if (pSqDiagEventsForPage) count = pSqDiagEventsForPage( jit_pages[i], events, 16 );
++        if (!count) ERR( "  none\n" );
++        for (j = 0; j < count; j++)
++            ERR( "  tick=%I64u type=%s addr=%016I64x\n", events[j].Tick, sq_event_name(events[j].Type), events[j].Address );
++    }
++    {
++        struct sq_diag_audit_summary sum;
++        struct sq_diag_mismatch mismatches[8];
++        ULONG count = 0;
++        if (pSqDiagAuditBlocks)
++        {
++            count = pSqDiagAuditBlocks( &sum, mismatches, 8 );
++            ERR( " squark-diag: block-audit blocks=%I64u hashed=%I64u matches=%I64u mismatches=%I64u unreadable=%I64u nohash=%I64u locked=%I64u now=%I64u hz=%I64u\n",
++                 sum.Blocks, sum.Hashed, sum.Matches, sum.Mismatches, sum.Unreadable, sum.NoHash, sum.Locked, sum.NowTick, sum.TickHz );
++            if (count > 8) count = 8;
++            for (j = 0; j < count; j++)
++                ERR( "  mismatch addr=%016I64x host=%016I64x hash=%016I64x computed=%016I64x\n",
++                     mismatches[j].Address, mismatches[j].HostCode, mismatches[j].CodeHash, mismatches[j].Computed );
++        }
++        else ERR( " squark-diag: block-audit unavailable\n" );
++    }
++}
++
+ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context, BOOL first_chance )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+@@ -1001,6 +1176,7 @@ NTSTATUS SYSCALL_API NtRaiseException( EXCEPTION_RECORD *rec, CONTEXT *context,
+         ERR( " rsi=%016I64x rdi=%016I64x  r8=%016I64x  r9=%016I64x\n", context->Rsi, context->Rdi, context->R8, context->R9 );
+         ERR( " r10=%016I64x r11=%016I64x r12=%016I64x r13=%016I64x\n", context->R10, context->R11, context->R12, context->R13 );
+         ERR( " r14=%016I64x r15=%016I64x mxcsr=%08lx\n", context->R14, context->R15, context->MxCsr );
++        sq_diag_crash_scan( context );
+     }
+     context_x64_to_arm_xstate( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+     /* a debugger reads and sets the thread's debug registers at the event through the context the server keeps for

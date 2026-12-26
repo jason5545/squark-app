@@ -1,0 +1,430 @@
+JIT: crash diagnostics for Wine's ntdll (event ring and block-hash audit)
+
+For the simulator's intermittent Free Flight world-map crash (an unhandled x64 read of address 6 in
+CoherentGTJS.dll), leave the last events of JIT-pool pages and a hash audit of every registered block in the
+FEX context for Wine's ntdll second-chance exception handler to read:
+
+- ContextImpl keeps a lock-free 4096-entry ring (Tick, Page, Address, Type) of JIT-pool page events:
+  write faults, unchanged SMC stores skipped, retire, reinstate, 0052 settle, cold compile and recompile.
+  The event clock is the emulator's cycle counter; recording it costs one atomic increment and a store.
+- libarm64ecfex.dll exports SqDiagEventsForPage and SqDiagAuditBlocks (called from ntdll). The audit walks
+  every code buffer's BlockList with non-blocking shared locks, recomputes HashCodeRanges(Entry.Ranges) with
+  the CodeHash low bit masked as stored, and reports blocks/NoHash/unreadable/matches/mismatches plus up to
+  Max mismatch records; guest ranges are checked readable through NtQueryVirtualMemory, set in InitJitPools.
+- SQUARK_FEX_TEST_SKIP_INVALIDATE=1 test switch: on a write fault, unprotect the page with the raw
+  NtProtectVirtualMemory syscall and return without invalidating the page's blocks. The old block stays
+  registered with the old hash and executes stale bytes.
+
+Verified with an isolated runtime/prefix: normal self-modifying call returns the new value with
+block-audit mismatches=0; with the switch it returns the old value and reports mismatches=1
+(mismatch addr=... host=... hash=... computed=...). Existing tests pass: jitstress 0 stale, smcsub S1-S9
+stale=0, icaba default/COLD=0/QUIET=5/QUIET=600000/T1=0/50 cycles PASS; jitforward 78.9 ms first run and
+6.3 us settled (documented 75 ms / 6.3 us).
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+index 9097296..89e62f5 100644
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -139,8 +139,86 @@ public:
+                                   std::span<const DiskCache::BlobThunkRelocation> ThunkRelocs);
+ };
+ 
++// squark 0054: crash diagnostics shared with Wine's ntdll on an unhandled x64 exception.
++struct SqDiagEvent {
++  uint64_t Tick;
++  uint64_t Page;
++  uint64_t Address;
++  uint32_t Type;
++  uint32_t Pad;
++};
++struct SqDiagAuditSummary {
++  uint64_t Blocks;
++  uint64_t Hashed;
++  uint64_t Matches;
++  uint64_t Mismatches;
++  uint64_t Unreadable;
++  uint64_t NoHash;
++  uint64_t Locked;
++  uint64_t NowTick;
++  uint64_t TickHz;
++};
++struct SqDiagMismatch {
++  uint64_t Address;
++  uint64_t HostCode;
++  uint64_t CodeHash;
++  uint64_t Computed;
++};
++
+ class ContextImpl final : public FEXCore::Context::Context, public CPU::SharedCodeBufferManager {
+ public:
++  // squark 0054: lock-free ring of recent JIT pool page events, read by ntdll in the second-chance handler.
++  static constexpr size_t SQ_DIAG_EVENTS = 4096;
++  struct SqDiagEventEntry {
++    uint64_t Seq;
++    uint64_t Tick;
++    uint64_t Page;
++    uint64_t Address;
++    uint32_t Type;
++    uint32_t Pad;
++  };
++  SqDiagEventEntry SqDiagRing[SQ_DIAG_EVENTS] {};
++  std::atomic<uint64_t> SqDiagNext {0};
++
++  void SqDiagRecord(uint32_t Type, uint64_t Page, uint64_t Address = 0) override {
++    const uint64_t Seq = SqDiagNext.fetch_add(1, std::memory_order_relaxed) + 1;
++    auto& E = SqDiagRing[(Seq - 1) & (SQ_DIAG_EVENTS - 1)];
++    __atomic_store_n(&E.Seq, 0, __ATOMIC_RELAXED);
++    E.Tick = FEXCore::SHMStats::GetCycleCounter();
++    E.Page = Page & ~static_cast<uint64_t>(FEXCore::Utils::FEX_PAGE_SIZE - 1);
++    E.Address = Address;
++    E.Type = Type;
++    E.Pad = 0;
++    __atomic_store_n(&E.Seq, Seq, __ATOMIC_RELEASE);
++  }
++
++  size_t SqDiagEventsForPage(uint64_t Page, void* OutPtr, size_t Max) override {
++    auto* Out = static_cast<SqDiagEvent*>(OutPtr);
++    if (!Out || !Max) {
++      return 0;
++    }
++    Page &= ~static_cast<uint64_t>(FEXCore::Utils::FEX_PAGE_SIZE - 1);
++    const uint64_t Top = SqDiagNext.load(std::memory_order_acquire);
++    size_t Count = 0;
++    for (uint64_t Seq = Top; Seq > 0 && Count < Max && Seq + SQ_DIAG_EVENTS > Top; Seq--) {
++      auto& E = SqDiagRing[(Seq - 1) & (SQ_DIAG_EVENTS - 1)];
++      if (__atomic_load_n(&E.Seq, __ATOMIC_ACQUIRE) != Seq) {
++        continue;
++      }
++      const uint64_t Tick = E.Tick, EPage = E.Page, Address = E.Address;
++      const uint32_t Type = E.Type;
++      if (__atomic_load_n(&E.Seq, __ATOMIC_ACQUIRE) != Seq) {
++        continue;
++      }
++      if (Page && EPage != Page) {
++        continue;
++      }
++      Out[Count++] = {Tick, EPage, Address, Type, 0};
++    }
++    return Count;
++  }
++
++  uint32_t SqDiagAuditBlocks(void* SummaryPtr, void* OutPtr, uint32_t Max) override;
+   // Context base class implementation.
+   bool InitCore() override;
+ 
+@@ -410,6 +488,7 @@ public:
+         // with the pages behind it, so that the new units run on across them (those stay queued until they are looked at)
+         const uint64_t First = E.Page;
+         Pages[Count++] = First;
++        SqDiagRecord(SQ_DIAG_EV_SETTLE, First, First);
+         while (Count < Max) {
+           const uint64_t Next = Pages[Count - 1] + FEXCore::Utils::FEX_PAGE_SIZE;
+           auto& N = SqPool[(Next >> 12) % SQ_POOL_PAGES];
+@@ -417,6 +496,7 @@ public:
+             break;
+           }
+           Pages[Count++] = Next;
++          SqDiagRecord(SQ_DIAG_EV_SETTLE, Next, Next);
+         }
+       }
+     }
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 84ad92c..bbb6b8d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -103,6 +103,7 @@ void (*HbJitWriteFn)(bool Enable) = nullptr;
+ bool (*SqABILocalFlagsFn)(uint64_t RIP) = nullptr;
+ bool (*SqJitPoolFn)(uint64_t RIP) = nullptr;
+ bool (*SqJitPoolTestFn)(uint64_t RIP) = nullptr;
++bool (*SqDiagRangeReadableFn)(uint64_t Address, uint64_t Size) = nullptr;
+ 
+ #ifdef ARCHITECTURE_arm64ec
+ // Private profiling data, separate from the versioned shared statistics layout.
+@@ -1247,6 +1248,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   if (Reinstatable) {
+     if (auto HostCode = ReinstateRetired(Thread, GuestRIP)) {
+       // Highball (diagnosis v13): oncode = reinstated
++      SqDiagRecord(SQ_DIAG_EV_REINSTATE, GuestRIP, GuestRIP);
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedSMCStoresOnCode, 1);
+ #ifdef ARCHITECTURE_arm64ec
+       CountFastUD(11);
+@@ -1487,6 +1489,7 @@ RecompileForSMC:
+         (SMCRecompiled < 16 && (ProtectedNow || HbInlineUnit || Thread->FrontendDecoder->IsEntryWritable()) &&
+          !Thread->FrontendDecoder->DecodedCodeUnchanged())) {
+       SMCRecompiled++;
++      SqDiagRecord(SQ_DIAG_EV_RECOMPILE, GuestRIP, GuestRIP);
+       // Highball (diagnosis v13): float = second passes (bytes moved during the compile)
+       FEXCORE_PROFILE_INSTANT_INCREMENT(Thread, AccumulatedFloatFallbackCount, 1);
+       Thread->CPUBackend->ClearRelocations();
+@@ -1752,6 +1755,67 @@ uint64_t ContextImpl::HashCodeRanges(std::span<const std::pair<uint64_t, uint64_
+   return Hash ? Hash : 1;
+ }
+ 
++// squark 0054: recompute every registered block's CodeHash against its guest Ranges for the crash report.
++uint32_t ContextImpl::SqDiagAuditBlocks(void* SummaryPtr, void* OutPtr, uint32_t Max) {
++  auto* Summary = static_cast<SqDiagAuditSummary*>(SummaryPtr);
++  auto* Out = static_cast<SqDiagMismatch*>(OutPtr);
++  if (!Summary) {
++    return 0;
++  }
++  *Summary = {};
++  Summary->NowTick = FEXCore::SHMStats::GetCycleCounter();
++  Summary->TickHz = FEXCore::Utils::SpinWaitLock::CycleCounterFrequency;
++  std::shared_lock CodeLock(CodeInvalidationMutex, std::try_to_lock);
++  if (!CodeLock.owns_lock()) {
++    Summary->Locked = 1;
++    return 0;
++  }
++  std::unique_lock ListLock(CodeBufferListLock, std::try_to_lock);
++  if (!ListLock.owns_lock()) {
++    Summary->Locked = 2;
++    return 0;
++  }
++  uint32_t MismatchCount = 0;
++  for (auto& Weak : CodeBufferList) {
++    auto Strong = Weak.lock();
++    if (!Strong) {
++      continue;
++    }
++    auto& Map = *Strong->LookupCache;
++    auto ReadLock = Map.AcquireReadLock();
++    for (const auto& [Address, Entry] : Map.BlockList) {
++      Summary->Blocks++;
++      if (!Entry.CodeHash) {
++        Summary->NoHash++;
++        continue;
++      }
++      bool Readable = SqDiagRangeReadableFn != nullptr;
++      for (const auto& [Start, Size] : Entry.Ranges) {
++        if (!Readable || !SqDiagRangeReadableFn(Start, Size)) {
++          Readable = false;
++          break;
++        }
++      }
++      if (!Readable) {
++        Summary->Unreadable++;
++        continue;
++      }
++      Summary->Hashed++;
++      const uint64_t Computed = (HashCodeRanges(Entry.Ranges) & ~1ULL) | (Entry.CodeHash & 1);
++      if (Computed == Entry.CodeHash) {
++        Summary->Matches++;
++      } else {
++        if (Out && MismatchCount < Max) {
++          Out[MismatchCount] = {Address, Entry.HostCode, Entry.CodeHash, Computed};
++        }
++        MismatchCount++;
++      }
++    }
++  }
++  Summary->Mismatches = MismatchCount;
++  return MismatchCount;
++}
++
+ // Highball smc-retire: a retired block at GuestRIP in this thread's code buffer whose instruction bytes are back. The
+ // caller holds CodeInvalidationMutex shared, so nothing retires or purges meanwhile. Its pages are protected again
+ // before the bytes are hashed: a write after the protection faults and waits for this compilation to end, then
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 78c8b7a..033218d 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1898,6 +1898,7 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   if (const uint64_t ColdInst = FEXCore::Context::ContextImpl::SqPoolColdInst();
+       ColdInst && Unlimited && EntryWritable && MaxInst > ColdInst && FEXCore::Context::SqJitPoolTestFn && CTX->SqPoolEntryIsCold(PC)) {
+     MaxInst = ColdInst;
++    CTX->SqDiagRecord(FEXCore::Context::SQ_DIAG_EV_COLD_COMPILE, PC, PC);
+   }
+   this->MaxInst = MaxInst;
+   MaxCondBranchForward = 0;
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+index 3401ed9..6de5e30 100644
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -55,6 +55,19 @@ FEX_DEFAULT_VISIBILITY extern bool (*SqABILocalFlagsFn)(uint64_t RIP);
+ FEX_DEFAULT_VISIBILITY extern bool (*SqJitPoolFn)(uint64_t RIP);
+ // squark: the same test, set whatever SQUARK_FEX_HOT_JITPOOLS says (for the decoder's joins, 0047)
+ FEX_DEFAULT_VISIBILITY extern bool (*SqJitPoolTestFn)(uint64_t RIP);
++// squark 0054: whether a guest range can be read safely during the crash audit (Windows: NtQueryVirtualMemory)
++FEX_DEFAULT_VISIBILITY extern bool (*SqDiagRangeReadableFn)(uint64_t Address, uint64_t Size);
++// squark 0054: crash diagnostic event types
++enum SqDiagEventType : uint32_t {
++  SQ_DIAG_EV_WRITE = 1,
++  SQ_DIAG_EV_SKIP_SAME = 2,
++  SQ_DIAG_EV_RETIRE = 3,
++  SQ_DIAG_EV_REINSTATE = 4,
++  SQ_DIAG_EV_SETTLE = 5,
++  SQ_DIAG_EV_COLD_COMPILE = 6,
++  SQ_DIAG_EV_RECOMPILE = 7,
++};
++
+ enum OperatingMode {
+   MODE_32BIT,
+   MODE_64BIT,
+@@ -200,6 +213,10 @@ public:
+   // them, a few times a second). The caller invalidates them, so they are translated again without the limit. No lock of
+   // the emulator's may be held.
+   FEX_DEFAULT_VISIBILITY virtual size_t SqTakeQuietPoolPages(uint64_t* Pages, size_t Max) = 0;
++  // squark 0054: lock-free ring of recent JIT pool events, read by ntdll in the second-chance handler
++  FEX_DEFAULT_VISIBILITY virtual void SqDiagRecord(uint32_t, uint64_t, uint64_t) {}
++  FEX_DEFAULT_VISIBILITY virtual size_t SqDiagEventsForPage(uint64_t, void*, size_t) { return 0; }
++  FEX_DEFAULT_VISIBILITY virtual uint32_t SqDiagAuditBlocks(void*, void*, uint32_t) { return 0; }
+   // Highball HB_FEX_SMC_INLINE (2026-10-30): whether the page holding Address is no longer write-protected because every
+   // translation touching it checks its own bytes (the caller holds GetCodeInvalidationMutex, shared at least)
+   FEX_DEFAULT_VISIBILITY virtual bool HbIsInlinePage(uint64_t Address) const = 0;
+diff --git a/Source/Windows/ARM64EC/BTInterface.h b/Source/Windows/ARM64EC/BTInterface.h
+index f6d5f14..55be706 100644
+--- a/Source/Windows/ARM64EC/BTInterface.h
++++ b/Source/Windows/ARM64EC/BTInterface.h
+@@ -29,4 +29,7 @@ BOOL STDMETHODCALLTYPE GetX64Mxcsr(UINT32* Mxcsr);
+ BOOL STDMETHODCALLTYPE SetX64Mxcsr(UINT32 Mxcsr);
+ ULONG STDMETHODCALLTYPE GuestProtection(void* Address, ULONG Prot);
+ BOOL STDMETHODCALLTYPE GuestProtectionRange(void* Address, ULONG* Prot, SIZE_T* Size);
++// squark 0054: crash diagnostics exported to Wine's ntdll
++ULONG STDMETHODCALLTYPE SqDiagEventsForPage(uint64_t Page, void* Out, ULONG Max);
++ULONG STDMETHODCALLTYPE SqDiagAuditBlocks(void* Summary, void* Out, ULONG Max);
+ }
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index 9ba3818..eb2611d 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -826,8 +826,33 @@ void RemoveJitPools(uint64_t Address, uint64_t Size) {
+   }
+ }
+ 
++static bool SqDiagRangeReadable(uint64_t Address, uint64_t Size) {
++  if (!Size) {
++    return true;
++  }
++  uint64_t Page = Address & ~uint64_t {0xFFF};
++  const uint64_t End = Address + Size;
++  while (Page < End) {
++    MEMORY_BASIC_INFORMATION Info {};
++    const NTSTATUS Status = NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Page), MemoryBasicInformation, &Info, sizeof(Info), nullptr);
++    if (Status || Info.State != MEM_COMMIT || Info.RegionSize == 0) {
++      return false;
++    }
++    if (Info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) {
++      return false;
++    }
++    if (!(Info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
++      return false;
++    }
++    const uint64_t RegionEnd = reinterpret_cast<uint64_t>(Info.BaseAddress) + Info.RegionSize;
++    Page = RegionEnd > Page ? RegionEnd : Page + 0x1000;
++  }
++  return true;
++}
++
+ void InitJitPools() {
+   FEXCore::Context::SqJitPoolTestFn = IsJitPoolCode;
++  FEXCore::Context::SqDiagRangeReadableFn = SqDiagRangeReadable;
+   const char* Setting = std::getenv("SQUARK_FEX_HOT_JITPOOLS");
+   if (!Setting || strcmp(Setting, "1")) {
+     FEXCore::Context::SqJitPoolFn = IsJitPoolCode;
+@@ -1464,6 +1489,7 @@ NTSTATUS ProcessInit() {
+   Exception::HandlerConfig.emplace(*CTX);
+   InvalidationTracker.emplace(*CTX, Threads);
+   InvalidationTracker->HbThreadsMutex = &ThreadCreationMutex;
++  InvalidationTracker->HbNativeProtect = NtProtectVirtualMemoryNative;
+   ImageTracker.emplace(*CTX, false);
+ 
+   auto MainModule = reinterpret_cast<__TEB*>(NtCurrentTeb())->Peb->ImageBaseAddress;
+@@ -2119,6 +2145,15 @@ BOOL GuestProtectionRange(void* Address, ULONG* Prot, SIZE_T* Size) {
+          InvalidationTracker->GuestProtectionRange(reinterpret_cast<uint64_t>(Address), *Prot, *Size);
+ }
+ 
++// squark 0054: crash diagnostics for Wine's ntdll second-chance handler.
++ULONG SqDiagEventsForPage(uint64_t Page, void* Out, ULONG Max) {
++  return CTX ? static_cast<ULONG>(CTX->SqDiagEventsForPage(Page, Out, Max)) : 0;
++}
++
++ULONG SqDiagAuditBlocks(void* Summary, void* Out, ULONG Max) {
++  return CTX ? CTX->SqDiagAuditBlocks(Summary, Out, Max) : 0;
++}
++
+ // Not part of the Windows emulator interface. The calling thread's x87 state, for ntdll's RtlCaptureContext and setjmp,
+ // which run as native code and cannot read it: x64 Windows captures the live control word and RtlRestoreContext and
+ // longjmp load it back, so a made up one would reset the precision and rounding of every program that unwinds an
+diff --git a/Source/Windows/ARM64EC/libarm64ecfex.def b/Source/Windows/ARM64EC/libarm64ecfex.def
+index 84e5de4..2af395c 100644
+--- a/Source/Windows/ARM64EC/libarm64ecfex.def
++++ b/Source/Windows/ARM64EC/libarm64ecfex.def
+@@ -27,3 +27,5 @@ EXPORTS
+   SetX64Mxcsr
+   GuestProtection
+   GuestProtectionRange
++  SqDiagEventsForPage
++  SqDiagAuditBlocks
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 9d80b67..4084985 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -753,6 +753,23 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+   }(FaultAddress);
+ 
+   if (NeedsInvalidate) {
++    // squark 0054 test switch: let this write land and unprotect the page but deliberately skip invalidation,
++    // leaving the old block registered with the hash of the old bytes (test-only).
++    static const bool TestSkipInvalidate = [] {
++      const char* Setting = getenv("SQUARK_FEX_TEST_SKIP_INVALIDATE");
++      return Setting && Setting[0] == '1' && Setting[1] == 0;
++    }();
++    if (TestSkipInvalidate) {
++      CTX.SqDiagRecord(FEXCore::Context::SQ_DIAG_EV_WRITE, FaultAddress, FaultAddress);
++      ULONG TmpProt;
++      void* TmpAddress = reinterpret_cast<void*>(FaultAddress);
++      SIZE_T TmpSize = 1;
++      // Raw syscall: ntdll's exported NtProtectVirtualMemory would notify FEX and invalidate the block (the thing under test)
++      if (HbNativeProtect) {
++        HbNativeProtect(NtCurrentProcess(), &TmpAddress, &TmpSize, UntrapProt, &TmpProt);
++      }
++      return true;
++    }
+     FEXCore::Context::Context::CallRetResetSink Sink;
+     Sink.Count = 0;
+     const bool Stats = Thread && Thread->ThreadStats;
+@@ -788,6 +805,7 @@ bool InvalidationTracker::HandleRWXAccessViolation(FEXCore::Core::InternalThread
+         Thread->ThreadStats->AccumulatedSMCStoresUndecoded++;
+       }
+       // Highball smc-retire: the page's blocks are kept aside, to come back if the guest writes their bytes back
++      CTX.SqDiagRecord(FEXCore::Context::SQ_DIAG_EV_WRITE, FaultAddress, FaultAddress);
+       InvalidateIntervalInternalLocked(FaultAddress & FEXCore::Utils::FEX_PAGE_MASK, FEXCore::Utils::FEX_PAGE_SIZE, true);
+       HbFaultStats = nullptr;
+       if (DeferCallRet) {
+@@ -933,6 +951,7 @@ bool InvalidationTracker::TrySkipUnchangedStore(uint64_t* X, uint64_t& Sp, uint6
+   }
+   // a bulk copy of unchanged bytes is cheaper as one invalidation than as a fault per store
+   const uint64_t Page = S.Address & FEXCore::Utils::FEX_PAGE_MASK;
++  CTX.SqDiagRecord(FEXCore::Context::SQ_DIAG_EV_SKIP_SAME, Page, FaultAddress);
+   uint64_t Now, Frequency;
+   __asm__ volatile("mrs %0, cntvct_el0" : "=r"(Now));
+   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(Frequency));
+@@ -1070,6 +1089,7 @@ void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uin
+   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
+   const uint64_t BuffersBegin = HbFaultStats ? FEXCore::SHMStats::GetCycleCounter() : 0;
+   if (Retire) {
++    CTX.SqDiagRecord(FEXCore::Context::SQ_DIAG_EV_RETIRE, Address, Size);
+     CTX.RetireCodeBuffersCodeRange(Address, Size);
+   } else {
+     CTX.InvalidateCodeBuffersCodeRange(Address, Size);
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+index a3fe1e9..9f45691 100644
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -5,6 +5,7 @@
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <array>
++#include <windows.h>
+ #include <mutex>
+ #include <shared_mutex>
+ #include <unordered_map>
+@@ -135,6 +136,8 @@ private:
+ public:
+   // The mutex that keeps Threads stable (ARM64EC's ThreadCreationMutex); without it nothing is deferred
+   std::recursive_mutex* HbThreadsMutex {};
++  // squark 0054 test-only: raw NtProtectVirtualMemory that skips the memory-protection notification (ARM64EC sets it)
++  LONG (NTAPI* HbNativeProtect)(HANDLE, PVOID*, SIZE_T*, ULONG, ULONG*) {};
+ private:
+   FEXCore::SHMStats::ThreadStats* HbFaultStats {};
+   bool ReplaySkipUnchanged {true};

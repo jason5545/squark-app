@@ -199,6 +199,16 @@ and load in 14.7 s instead of 20.8 (squark records 25.89). Every new writer of a
   switch of this series off, and none in 113 million after. Erasing the replaced block instead cost the A380X's
   instruments 20 % of their load time: large units keep having entry points where small ones start (squark records
   25.93).
+- `0054`: crash diagnostics for Wine's ntdll's second-chance handler. `ContextImpl` records a lock-free 4096-entry ring
+  of JIT-pool page events (write fault on code, skipped unchanged SMC store, retire, reinstate, 0052 settle, cold
+  compile, recompile) and `libarm64ecfex.dll` exports `SqDiagEventsForPage` and `SqDiagAuditBlocks`; the audit recomputes
+  every registered block's `CodeHash` from its guest `Ranges` (masking the low bit, checking readability with
+  NtQueryVirtualMemory via `SqDiagRangeReadableFn`) and reports blocks/hashed/matches/mismatches/unreadable/nohash/locked
+  plus up to 8 mismatch records. `SQUARK_FEX_TEST_SKIP_INVALIDATE=1` is a test-only switch that unprotects the page with
+  the raw `NtProtectVirtualMemory` and skips invalidation: the old block stays and returns stale bytes, so the audit
+  reports a mismatch (verified in an isolated runtime: normal self-modifying call returns the new value with
+  mismatches=0; switch on returns the old value with mismatches=1; jitstress, smcsub S1-S9 and icaba configurations pass,
+  jitforward unchanged at 78.9 ms first run / 6.3 us steady). Wine patch 0076 reads the ring and audit from ntdll.
 
 Measured on Apple M5 Max: the call/return path of call-dense code is bound by its stores and the memory-ordering
 flushes around them, not by instruction count, so 0035-0038 cut instructions without cutting cycles there.
